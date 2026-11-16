@@ -1,15 +1,24 @@
 """patchwork command-line interface."""
 
 import re
+import shutil
+import subprocess
+import sys
+import tempfile
+import time
+from collections.abc import Callable
+from dataclasses import dataclass
 from pathlib import Path
 
 import typer
 from dotenv import find_dotenv, load_dotenv
 from rich.console import Console
 from rich.panel import Panel
-from rich.prompt import Prompt
+from rich.prompt import Confirm, Prompt
+from rich.syntax import Syntax
+from rich.table import Table
 
-from patchwork import openrouter, workspace
+from patchwork import openrouter, patches, workspace
 
 console = Console()
 app = typer.Typer(
@@ -17,24 +26,49 @@ app = typer.Typer(
     add_completion=False,
 )
 
+MAX_ATTEMPTS = 3  # first try + 2 retries
+
 SYSTEM_PROMPT = """You are the code writer inside patchwork, a coding assistant.
 You work on one Python source file in the user's workspace.
-Every reply must contain the complete file, in exactly this format and nothing else:
+The file must run with `python <filename>.py` and use only the Python standard library.
+Each request says which reply format to use.
 
+WHOLE FILE format: the complete file and nothing else.
 FILE: <filename>.py
 ```python
 <entire file content>
 ```
 
-The file must run with `python <filename>.py` and use only the Python standard library.
-When a current file is given, keep its filename and return the whole updated file."""
+DIFF format: only a unified diff of the change and nothing else.
+```diff
+--- a/<filename>.py
++++ b/<filename>.py
+@@ -<old start>,<old count> +<new start>,<new count> @@
+ <unchanged context line>
+-<removed line>
++<added line>
+```
+Include 3 unchanged context lines around each change, copied exactly from the file.
+Line numbers shown with the file are for reference only and are not part of the file."""
 
 FILE_PATTERN = re.compile(r"^FILE:\s*(\S+)\s*$", re.MULTILINE)
 CODE_PATTERN = re.compile(r"```(?:python)?\s*\n(.*?)```", re.DOTALL)
 
 
-def parse_reply(reply: str) -> tuple[str, str]:
-    """Extract the filename and file content from the model's reply."""
+@dataclass
+class EditResult:
+    ok: bool
+    reason: str
+    attempts: int
+    output_tokens: int | None
+    cost: float | None
+    elapsed: float
+    reasoning_tokens: int | None = None
+    providers: str | None = None
+
+
+def parse_whole_reply(reply: str) -> tuple[str, str]:
+    """Extract the filename and file content from a WHOLE FILE reply."""
     file_match = FILE_PATTERN.search(reply)
     code_match = CODE_PATTERN.search(reply)
     if not file_match or not code_match:
@@ -42,24 +76,163 @@ def parse_reply(reply: str) -> tuple[str, str]:
     return file_match.group(1), code_match.group(1)
 
 
-def build_user_message(request: str, ws: Path, current_file: str | None) -> str:
+def build_message(request: str, ws: Path, current_file: str | None, mode: str) -> tuple[str, str | None]:
+    """Build the user message. Returns the message and the hash of the file the model is shown."""
     if current_file is None:
-        return f"Request: {request}"
+        return f"Request: {request}\n\nReply in WHOLE FILE format.", None
     content = workspace.read_file(ws, current_file)
-    return f"Current file {current_file}:\n```python\n{content}```\n\nRequest: {request}"
+    if mode == "diff":
+        message = (
+            f"Current file {current_file}:\n{patches.with_line_numbers(content)}\n\n"
+            f"Request: {request}\n\nReply in DIFF format."
+        )
+    else:
+        message = (
+            f"Current file {current_file}:\n```python\n{content}```\n\n"
+            f"Request: {request}\n\nReply in WHOLE FILE format."
+        )
+    return message, patches.file_hash(content)
 
 
-@app.command()
+def show_patch(patch: str) -> None:
+    console.print(Syntax(patch, "diff", theme="ansi_dark"))
+
+
+def run_edit(
+    model: str,
+    messages: list[dict],
+    ws: Path,
+    current_file: str | None,
+    request: str,
+    mode: str,
+    confirm: Callable[[str], bool],
+) -> tuple[EditResult, str | None]:
+    """Ask the model for one change, retrying unusable replies. Returns the result and the file written."""
+    message, expected_hash = build_message(request, ws, current_file, mode)
+    messages.append({"role": "user", "content": message})
+
+    tokens: list[int | None] = []
+    costs: list[float | None] = []
+    reasoning: list[int | None] = []
+    providers: list[str] = []
+    elapsed = 0.0
+    reason = ""
+
+    def result(ok: bool, why: str, attempt: int) -> EditResult:
+        total_tokens = None if not tokens or None in tokens else sum(tokens)
+        total_cost = None if not costs or None in costs else sum(costs)
+        total_reasoning = None if not reasoning or None in reasoning else sum(reasoning)
+        provider_names = ", ".join(dict.fromkeys(providers)) or None
+        return EditResult(
+            ok, why, attempt, total_tokens, total_cost, elapsed, total_reasoning, provider_names
+        )
+
+    for attempt in range(1, MAX_ATTEMPTS + 1):
+        start = time.perf_counter()
+        try:
+            with console.status(f"Waiting for the model (attempt {attempt})..."):
+                reply = openrouter.chat(model, messages)
+        except openrouter.OpenRouterError as exc:
+            elapsed += time.perf_counter() - start
+            return result(False, f"Model call failed: {exc}", attempt), None
+        tokens.append(reply.output_tokens)
+        costs.append(reply.cost)
+        reasoning.append(reply.reasoning_tokens)
+        if reply.provider:
+            providers.append(reply.provider)
+        messages.append({"role": "assistant", "content": reply.text})
+
+        patch = None
+        try:
+            if mode == "diff" and current_file is not None:
+                patch = patches.extract_diff(reply.text)
+                patches.apply_patch(ws, current_file, patch, expected_hash, dry_run=True)
+            else:
+                filename, content = parse_whole_reply(reply.text)
+                if current_file and filename != current_file:
+                    raise ValueError(f"Model returned '{filename}' but the program file is '{current_file}'.")
+                workspace.resolve_path(ws, filename)
+        except (patches.PatchError, ValueError, workspace.WorkspaceError) as exc:
+            elapsed += time.perf_counter() - start
+            reason = str(exc)
+            if patch is not None:
+                console.print(f"[yellow]Rejected diff from attempt {attempt}:[/yellow]")
+                show_patch(patch)
+            if attempt < MAX_ATTEMPTS:
+                console.print(f"[yellow]Attempt {attempt} unusable: {reason} Retrying.[/yellow]")
+                messages.append(
+                    {"role": "user", "content": f"That reply could not be used: {reason}\nSend a corrected reply."}
+                )
+            continue
+        elapsed += time.perf_counter() - start
+        break
+    else:
+        return result(False, f"No usable reply after {MAX_ATTEMPTS} attempts: {reason}", MAX_ATTEMPTS), None
+
+    if mode == "diff" and current_file is not None:
+        if not confirm(patch):
+            return result(False, "Patch rejected by the user.", attempt), None
+        try:
+            patches.apply_patch(ws, current_file, patch, expected_hash)
+        except patches.PatchError as exc:
+            return result(False, str(exc), attempt), None
+        return result(True, "Patch applied.", attempt), current_file
+
+    workspace.write_file(ws, filename, content)
+    return result(True, "File written.", attempt), filename
+
+
+def ask_to_apply(patch: str) -> bool:
+    show_patch(patch)
+    return Confirm.ask("Apply this patch?")
+
+
+def apply_patch_file(ws: Path, current_file: str | None, patch_path: str) -> None:
+    """Handle '/apply <file>': run a patch file through the same checks."""
+    if current_file is None:
+        console.print("[red]There is no program file to patch yet.[/red]")
+        return
+    try:
+        patch = Path(patch_path).read_text()
+    except OSError as exc:
+        console.print(f"[red]Cannot read patch: {exc}[/red]")
+        return
+    expected_hash = patches.file_hash(workspace.read_file(ws, current_file))
+    if not ask_to_apply(patch):
+        console.print("Patch not applied.\n")
+        return
+    try:
+        patches.apply_patch(ws, current_file, patch, expected_hash)
+    except patches.PatchError as exc:
+        console.print(f"[red]Patch rejected, {current_file} unchanged: {exc}[/red]\n")
+        return
+    console.print(f"[green]Patched {current_file}[/green]\n")
+
+
+@app.callback(invoke_without_command=True)
 def main(
+    ctx: typer.Context,
     workspace_dir: Path = typer.Option(
         Path("."), "--workspace", "-w", help="Workspace folder the model may change."
     ),
     model: str = typer.Option(
         None, "--model", "-m", help="OpenRouter model ID, e.g. deepseek/deepseek-v4.1-flash-1017."
     ),
+    edit_mode: str = typer.Option(
+        "diff", "--edit-mode", "-e", help="How the model edits an existing file: diff or whole."
+    ),
 ) -> None:
-    """Start patchwork in a workspace folder and type what you want to build or change."""
+    """Start patchwork in a workspace folder and type what you want to build or change.
+
+    Inside the session, '/apply <patch file>' runs a patch file through the same checks.
+    """
     load_dotenv(find_dotenv(usecwd=True))
+    if ctx.invoked_subcommand is not None:
+        return
+
+    if edit_mode not in {"diff", "whole"}:
+        console.print("[red]--edit-mode must be 'diff' or 'whole'.[/red]")
+        raise typer.Exit(1)
 
     ws = workspace_dir.resolve()
     if not ws.is_dir():
@@ -71,12 +244,12 @@ def main(
 
     console.print(
         Panel(
-            f"[bold]patchwork[/bold]\nmodel: {model}\nworkspace: {ws}",
+            f"[bold]patchwork[/bold]\nmodel: {model}\nworkspace: {ws}\nedit mode: {edit_mode}",
             title="patchwork",
             expand=False,
         )
     )
-    console.print("Type a request, or 'exit' to quit.\n")
+    console.print("Type a request, '/apply <patch file>', or 'exit' to quit.\n")
 
     messages = [{"role": "system", "content": SYSTEM_PROMPT}]
     current_file = workspace.find_program_file(ws)
@@ -87,26 +260,88 @@ def main(
             break
         if not request:
             continue
-
-        messages.append({"role": "user", "content": build_user_message(request, ws, current_file)})
-        try:
-            with console.status("Waiting for the model..."):
-                reply = openrouter.chat(model, messages)
-        except openrouter.OpenRouterError as exc:
-            console.print(f"[red]Model call failed: {exc}[/red]")
-            messages.pop()
-            continue
-        messages.append({"role": "assistant", "content": reply})
-
-        try:
-            filename, content = parse_reply(reply)
-            if current_file and filename != current_file:
-                raise ValueError(f"Model returned '{filename}' but the program file is '{current_file}'.")
-            path = workspace.write_file(ws, filename, content)
-        except (ValueError, workspace.WorkspaceError) as exc:
-            console.print(f"[red]No file written: {exc}[/red]")
+        if request.startswith("/apply "):
+            apply_patch_file(ws, current_file, request.removeprefix("/apply ").strip())
             continue
 
-        current_file = filename
-        line_count = len(content.splitlines())
-        console.print(f"[green]Wrote {path.relative_to(ws)} ({line_count} lines)[/green]\n")
+        outcome, written = run_edit(model, messages, ws, current_file, request, edit_mode, ask_to_apply)
+        if not outcome.ok:
+            console.print(f"[red]No change made: {outcome.reason}[/red]\n")
+            continue
+        current_file = written
+        line_count = len(workspace.read_file(ws, written).splitlines())
+        console.print(f"[green]{outcome.reason} {written} now has {line_count} lines.[/green]\n")
+
+
+DEFAULT_REQUEST = (
+    "Add a --top N command-line option that sets how many most common words are printed "
+    "(default 3). Keep the existing output format."
+)
+
+
+def run_change_test(test: Path, program: Path) -> tuple[str, str]:
+    """Run the change's test script against one result. Returns (PASS/FAIL, detail)."""
+    try:
+        result = subprocess.run(
+            [sys.executable, str(test), str(program)], capture_output=True, text=True, timeout=30
+        )
+    except subprocess.TimeoutExpired:
+        return "FAIL", "test timed out"
+    detail = (result.stdout + result.stderr).strip().splitlines()
+    return ("PASS" if result.returncode == 0 else "FAIL"), (detail[-1] if detail else "")
+
+
+def show(value: float | int | None, fmt: str) -> str:
+    return "unavailable" if value is None else format(value, fmt)
+
+
+@app.command()
+def compare(
+    model: str = typer.Option(..., "--model", "-m", help="OpenRouter model ID used for both runs."),
+    request: str = typer.Option(DEFAULT_REQUEST, "--request", "-r", help="The small change to request."),
+    baseline: Path = typer.Option(
+        Path("inputs/wordstats_baseline.py"), "--baseline", help="Starting copy of the demo file."
+    ),
+    test: Path = typer.Option(
+        Path("inputs/test_top_option.py"), "--test", help="Script that tests the requested change."
+    ),
+    file_name: str = typer.Option("wordstats.py", "--file-name", help="Name of the demo file."),
+) -> None:
+    """Request the same change as a whole file and as a diff, then compare the results."""
+    for path in (baseline, test):
+        if not path.is_file():
+            console.print(f"[red]Not found: {path}[/red]")
+            raise typer.Exit(1)
+
+    table = Table(title=f"whole file vs diff, model {model}")
+    for column in (
+        "mode", "edit", "attempts", "test", "output tokens", "reasoning tokens",
+        "elapsed (s)", "cost (USD)", "provider",
+    ):
+        table.add_column(column)
+
+    for mode in ("whole", "diff"):
+        with tempfile.TemporaryDirectory() as tmp:
+            ws = Path(tmp)
+            shutil.copy(baseline, ws / file_name)
+            messages = [{"role": "system", "content": SYSTEM_PROMPT}]
+            console.print(f"Running the {mode} request...")
+            outcome, _ = run_edit(model, messages, ws, file_name, request, mode, lambda patch: True)
+            if outcome.ok:
+                test_result, detail = run_change_test(test, ws / file_name)
+            else:
+                test_result, detail = "FAILED EDIT", outcome.reason
+            console.print(f"{mode}: {test_result} {detail}")
+            table.add_row(
+                mode,
+                "applied" if outcome.ok else "failed",
+                str(outcome.attempts),
+                test_result,
+                show(outcome.output_tokens, "d"),
+                show(outcome.reasoning_tokens, "d"),
+                show(outcome.elapsed, ".2f"),
+                show(outcome.cost, ".6f"),
+                outcome.providers or "unavailable",
+            )
+
+    console.print(table)

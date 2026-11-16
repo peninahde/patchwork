@@ -20,12 +20,19 @@ def main() -> None:
     words = len(text.split())
     lines = len(text.splitlines())
     characters = len(text)
+    words_list = re.findall(r"\w+", text.lower())
 
     print(f"Words: {words}")
     print(f"Lines: {lines}")
     print(f"Characters: {characters}")
 
-    word_counts = Counter(re.findall(r"\w+", text.lower()))
+    if words_list:
+        average_length = sum(len(word) for word in words_list) / len(words_list)
+    else:
+        average_length = 0.0
+    print(f"Average word length: {average_length:.2f}")
+
+    word_counts = Counter(words_list)
     top_words = word_counts.most_common(3)
 
     print("Top 3 words:")

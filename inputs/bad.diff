@@ -1,0 +1,8 @@
+--- a/wordstats.py
++++ b/wordstats.py
+@@ -20,5 +20,5 @@
+     words = len(text.split())
+     lines = len(text.splitlines())
+-    print(f"Total words: {words}")
++    print(f"Total words counted: {words}")
+     characters = len(text)
