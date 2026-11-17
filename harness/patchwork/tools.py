@@ -1,11 +1,16 @@
 """The tools the model can call: their definitions, request checks and execution."""
 
 import json
+import subprocess
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from pathlib import Path
 
 from patchwork import patches, sandbox, workspace
+
+MAX_READ_LINES = 200
+MAX_SEARCH_HITS = 50
+MAX_LINE_LENGTH = 200
 
 TOOL_SCHEMAS = [
     {
@@ -33,7 +38,9 @@ TOOL_SCHEMAS = [
             "description": (
                 "Change a file by applying a unified diff. Use '--- a/<path>' and '+++ b/<path>' headers "
                 "and @@ hunks with 3 unchanged context lines copied exactly from the file. "
-                "The file must have been read with read_file first. Files under tests/ cannot be changed. "
+                "An existing file must have been read (read_file or read_lines) first. To create a new file, "
+                "send a diff from '--- /dev/null' to '+++ b/<path>' with every line added. "
+                "Files under tests/ cannot be changed. "
                 "After a successful patch the full test suite runs and its result is included."
             ),
             "parameters": {
@@ -55,6 +62,58 @@ TOOL_SCHEMAS = [
                 "Returns the test command, its exit status, pass/fail counts and the test output."
             ),
             "parameters": {"type": "object", "properties": {}},
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "list_files",
+            "description": "List the files in the workspace (or one folder of it) with their line counts.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "folder": {"type": "string", "description": "Folder relative to the workspace. Default: all."}
+                },
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "read_lines",
+            "description": (
+                f"Read lines start..end (1-based, inclusive) of a workspace file, at most {MAX_READ_LINES} lines. "
+                "Returns them with line numbers (for reference only, not part of the file). "
+                "Counts as reading the file for apply_diff."
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "path": {"type": "string", "description": "File path relative to the workspace."},
+                    "start": {"type": "integer", "description": "First line to read (1-based)."},
+                    "end": {"type": "integer", "description": "Last line to read (inclusive)."},
+                },
+                "required": ["path", "start", "end"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "search_text",
+            "description": (
+                "Search workspace files for a regular expression. Returns one line per hit as "
+                "path:line_number:matching_line."
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "pattern": {"type": "string", "description": "Regular expression to search for."},
+                    "path": {"type": "string", "description": "Limit the search to this file or folder."},
+                    "ignore_case": {"type": "boolean", "description": "Match regardless of case."},
+                },
+                "required": ["pattern"],
+            },
         },
     },
 ]
@@ -92,15 +151,24 @@ def _parse_arguments(raw: str, required: list[str]) -> dict:
     return args
 
 
-def _workspace_file(ctx: ToolContext, path: str) -> str:
-    """Check the path stays inside the workspace and return it relative to the workspace."""
+def _workspace_path(ctx: ToolContext, path: str) -> tuple[Path, str]:
+    """Check the path stays inside the workspace and is not excluded. Returns (absolute, relative)."""
     try:
         target = workspace.resolve_path(ctx.ws, path)
     except workspace.WorkspaceError as exc:
         raise ToolError(str(exc)) from exc
+    rel = target.relative_to(ctx.ws.resolve()).as_posix()
+    if workspace.is_excluded(rel):
+        raise ToolError(f"'{path}' is excluded (secrets, Git data, dependencies and generated files).")
+    return target, rel
+
+
+def _workspace_file(ctx: ToolContext, path: str) -> str:
+    """An existing, non-excluded workspace file, relative to the workspace."""
+    target, rel = _workspace_path(ctx, path)
     if not target.is_file():
         raise ToolError(f"'{path}' is not a file in the workspace.")
-    return target.relative_to(ctx.ws.resolve()).as_posix()
+    return rel
 
 
 def _clean_diff(diff: str) -> str:
@@ -114,6 +182,80 @@ def read_file(ctx: ToolContext, args: dict) -> str:
     content = workspace.read_file(ctx.ws, rel)
     ctx.read_hashes[rel] = patches.file_hash(content)
     return patches.with_line_numbers(content)
+
+
+def _as_int(value, name: str) -> int:
+    try:
+        return int(value)
+    except (TypeError, ValueError) as exc:
+        raise ToolError(f"Argument '{name}' must be a whole number.") from exc
+
+
+def read_lines(ctx: ToolContext, args: dict) -> str:
+    rel = _workspace_file(ctx, args["path"])
+    content = workspace.read_file(ctx.ws, rel)
+    ctx.read_hashes[rel] = patches.file_hash(content)  # the whole file is fingerprinted
+    lines = content.splitlines()
+    start = max(1, _as_int(args.get("start"), "start"))
+    end = min(len(lines), _as_int(args.get("end"), "end"), start + MAX_READ_LINES - 1)
+    if start > len(lines):
+        return f"{rel} has only {len(lines)} lines."
+    numbered = "\n".join(f"{i:4d} | {lines[i - 1]}" for i in range(start, end + 1))
+    return f"{numbered}\n(lines {start}-{end} of {len(lines)} in {rel})"
+
+
+def list_files(ctx: ToolContext, args: dict) -> str:
+    folder = args.get("folder") or "."
+    _, rel = _workspace_path(ctx, folder)
+    try:
+        files = workspace.list_files(ctx.ws, folder)
+    except FileNotFoundError:
+        raise ToolError(f"'{folder}' is not a folder in the workspace.")
+    if not files:
+        return "No files."
+    rows = []
+    for name in files:
+        try:
+            count = len(workspace.read_file(ctx.ws, name).splitlines())
+            rows.append(f"{name} ({count} lines)")
+        except UnicodeDecodeError:
+            rows.append(f"{name} (binary)")
+    return "\n".join(rows)
+
+
+def search_text(ctx: ToolContext, args: dict) -> str:
+    """ripgrep over exactly the files list_files allows, so exclusions always apply."""
+    scope = args.get("path") or "."
+    _, rel = _workspace_path(ctx, scope)
+    if (ctx.ws / rel).is_file():
+        files = [rel]
+    else:
+        files = workspace.list_files(ctx.ws, scope)
+    if not files:
+        return "No files to search."
+    command = ["rg", "--no-config", "--line-number", "--no-heading", "--with-filename", "--color", "never",
+               "--sort", "path"]
+    if args.get("ignore_case"):
+        command.append("--ignore-case")
+    command += ["-e", args["pattern"], "--", *files]
+    try:
+        result = subprocess.run(command, cwd=ctx.ws, capture_output=True, text=True, timeout=30)
+    except FileNotFoundError:
+        raise ToolError("ripgrep (rg) is not installed on this computer.")
+    if result.returncode == 1:
+        return f"No matches for {args['pattern']!r}."
+    if result.returncode != 0:
+        raise ToolError(f"Search failed: {result.stderr.strip()}")
+    hits = []
+    for line in result.stdout.splitlines():
+        path, number, text = line.split(":", 2)
+        if len(text) > MAX_LINE_LENGTH:
+            text = text[:MAX_LINE_LENGTH] + "..."
+        hits.append(f"{path}:{number}:{text}")
+    shown = hits[:MAX_SEARCH_HITS]
+    if len(hits) > MAX_SEARCH_HITS:
+        shown.append(f"... {len(hits) - MAX_SEARCH_HITS} more hits not shown; narrow the search.")
+    return "\n".join(shown)
 
 
 def _is_test_file(rel: str) -> bool:
@@ -136,12 +278,32 @@ def run_tests(ctx: ToolContext, args: dict) -> str:
     return run_suite(ctx).for_model()
 
 
+def _create_file(ctx: ToolContext, rel: str, diff: str) -> str:
+    try:
+        patches.create_file(ctx.ws, rel, diff, dry_run=True)
+    except patches.PatchError as exc:
+        raise ToolError(f"File not created: {exc}") from exc
+    if ctx.approve is not None and not ctx.approve(rel, diff):
+        raise ToolError(f"The user rejected the patch. {rel} not created.")
+    try:
+        content = patches.create_file(ctx.ws, rel, diff)
+    except patches.PatchError as exc:
+        raise ToolError(f"File not created: {exc}") from exc
+    ctx.read_hashes[rel] = patches.file_hash(content)
+    tests = run_suite(ctx)
+    return f"Created {rel} ({len(content.splitlines())} lines).\n\n{tests.for_model()}"
+
+
 def apply_diff(ctx: ToolContext, args: dict) -> str:
-    rel = _workspace_file(ctx, args["path"])
+    target, rel = _workspace_path(ctx, args["path"])
     if _is_test_file(rel):
         raise ToolError(f"'{rel}' is a test file. Tests cannot be changed; change the program instead.")
+    if not target.exists():
+        return _create_file(ctx, rel, _clean_diff(args["diff"]))
+    if not target.is_file():
+        raise ToolError(f"'{rel}' is not a file in the workspace.")
     if rel not in ctx.read_hashes:
-        raise ToolError(f"Read '{rel}' with read_file before changing it.")
+        raise ToolError(f"Read '{rel}' with read_file or read_lines before changing it.")
     expected_hash = ctx.read_hashes[rel]
     try:
         diff = _clean_diff(args["diff"])
@@ -165,6 +327,9 @@ HANDLERS = {
     "read_file": (read_file, ["path"]),
     "apply_diff": (apply_diff, ["path", "diff"]),
     "run_tests": (run_tests, []),
+    "list_files": (list_files, []),
+    "read_lines": (read_lines, ["path"]),
+    "search_text": (search_text, ["pattern"]),
 }
 
 

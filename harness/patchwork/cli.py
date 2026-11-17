@@ -203,26 +203,32 @@ def approve_patch(path: str, patch: str) -> bool:
     return ask_to_apply(patch)
 
 
-def apply_patch_file(ws: Path, current_file: str | None, patch_path: str) -> None:
+def apply_patch_file(ws: Path, patch_path: str) -> None:
     """Handle '/apply <file>': run a patch file through the same checks."""
-    if current_file is None:
-        console.print("[red]There is no program file to patch yet.[/red]")
-        return
     try:
         patch = Path(patch_path).read_text()
     except OSError as exc:
         console.print(f"[red]Cannot read patch: {exc}[/red]")
         return
-    expected_hash = patches.file_hash(workspace.read_file(ws, current_file))
+    targets = patches.TARGET_LINE.findall(patch)
+    if not targets:
+        console.print("[red]Patch has no '+++' file header.[/red]\n")
+        return
+    target = targets[0].removeprefix("b/")
+    try:
+        expected_hash = patches.file_hash(workspace.read_file(ws, target))
+    except (OSError, workspace.WorkspaceError) as exc:
+        console.print(f"[red]Cannot patch {target}: {exc}[/red]\n")
+        return
     if not ask_to_apply(patch):
         console.print("Patch not applied.\n")
         return
     try:
-        patches.apply_patch(ws, current_file, patch, expected_hash)
+        patches.apply_patch(ws, target, patch, expected_hash)
     except patches.PatchError as exc:
-        console.print(f"[red]Patch rejected, {current_file} unchanged: {exc}[/red]\n")
+        console.print(f"[red]Patch rejected, {target} unchanged: {exc}[/red]\n")
         return
-    console.print(f"[green]Patched {current_file}[/green]\n")
+    console.print(f"[green]Patched {target}[/green]\n")
 
 
 @app.callback(invoke_without_command=True)
@@ -276,7 +282,7 @@ def main(
         ws=ws, approve=None if auto else approve_patch, test_timeout=test_timeout, on_test=print_test_run
     )
     agent_messages = [{"role": "system", "content": agent.SYSTEM_PROMPT}]
-    current_file = workspace.find_program_file(ws)
+    has_program = workspace.has_python_files(ws)
 
     while True:
         request = Prompt.ask("[bold cyan]request[/bold cyan]").strip()
@@ -285,17 +291,17 @@ def main(
         if not request:
             continue
         if request.startswith("/apply "):
-            apply_patch_file(ws, current_file, request.removeprefix("/apply ").strip())
+            apply_patch_file(ws, request.removeprefix("/apply ").strip())
             continue
 
-        if current_file is None:
+        if not has_program:
             # No program yet: create it as one whole file.
             create_messages = [{"role": "system", "content": SYSTEM_PROMPT}]
             outcome, written = run_edit(model, create_messages, ws, None, request, "whole", ask_to_apply)
             if not outcome.ok:
                 console.print(f"[red]No file written: {outcome.reason}[/red]\n")
                 continue
-            current_file = written
+            has_program = True
             console.print(f"[green]{outcome.reason} {written}[/green]\n")
             continue
 

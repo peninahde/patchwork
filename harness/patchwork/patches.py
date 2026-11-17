@@ -94,3 +94,36 @@ def apply_patch(ws: Path, filename: str, patch: str, expected_hash: str, dry_run
 
     path.write_text(new_content)
     return new_content
+
+
+def is_new_file_patch(patch: str) -> bool:
+    """A diff whose old side is /dev/null creates a new file."""
+    return re.search(r"^--- /dev/null\s*$", patch, re.MULTILINE) is not None
+
+
+def create_file(ws: Path, filename: str, patch: str, dry_run: bool = False) -> str:
+    """Create a new workspace file from a '--- /dev/null' diff. Returns its content.
+
+    The same checks apply: only this file may be named, the file must not exist yet,
+    and the whole patch must apply (git apply --check) before anything is written.
+    """
+    if not is_new_file_patch(patch):
+        raise PatchError(f"'{filename}' does not exist. To create it, send a diff from '--- /dev/null'.")
+    _check_targets(patch, filename)
+    path = workspace.resolve_path(ws, filename)
+    if path.exists():
+        raise PatchError(f"'{filename}' already exists.")
+
+    strip = _strip_level(patch)
+    with tempfile.TemporaryDirectory() as tmp:
+        tmp_dir = Path(tmp)
+        patch_file = tmp_dir / "change.diff"
+        patch_file.write_text(patch)
+        _git_apply(tmp_dir, patch_file, strip, check_only=True)
+        if dry_run:
+            return ""
+        _git_apply(tmp_dir, patch_file, strip, check_only=False)
+        content = (tmp_dir / filename).read_text()
+
+    workspace.write_file(ws, filename, content)
+    return content

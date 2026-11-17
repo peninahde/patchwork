@@ -7,10 +7,12 @@ from dataclasses import dataclass
 from patchwork import openrouter, sandbox, tools, tracing
 
 SYSTEM_PROMPT = """You are the coding agent inside patchwork. You change Python code in the user's workspace using tools.
-- Read a file with read_file before changing it.
+- Find the code yourself: use list_files to see the project, search_text to locate names or text,
+  and read_lines (or read_file) to read the relevant part. Read a file before changing it.
 - Change files only with apply_diff, sending a unified diff with '--- a/<path>' and '+++ b/<path>' headers
   and @@ hunks with 3 unchanged context lines copied exactly from the file.
-  Line numbers shown by read_file are not part of the file.
+  Line numbers shown by read_file and read_lines are not part of the file.
+  To create a new file, send a diff from '--- /dev/null' to '+++ b/<path>'.
 - After every successful patch the full test suite runs automatically. You can also run it with run_tests.
 - The tests under tests/ cannot be changed. If tests fail, read the failure and fix the program, not the tests.
 - If a tool returns an error, fix the problem and try again.
@@ -44,10 +46,19 @@ def run_tool_traced(ctx: tools.ToolContext, name: str, arguments: str) -> str:
 def describe_call(name: str, arguments: str) -> str:
     """Short form of a tool call for the terminal, without the diff body."""
     try:
-        path = json.loads(arguments or "{}").get("path", "")
-    except (json.JSONDecodeError, AttributeError):
-        path = "?"
-    return f"{name}({path})"
+        args = json.loads(arguments or "{}")
+        if not isinstance(args, dict):
+            raise ValueError
+    except ValueError:
+        return f"{name}(?)"
+    if name == "search_text":
+        where = f" in {args['path']}" if args.get("path") else ""
+        return f"search_text({args.get('pattern', '')!r}{where})"
+    if name == "read_lines":
+        return f"read_lines({args.get('path', '')}:{args.get('start', '?')}-{args.get('end', '?')})"
+    if name == "list_files":
+        return f"list_files({args.get('folder') or '.'})"
+    return f"{name}({args.get('path', '')})"
 
 
 def run_request(

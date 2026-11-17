@@ -9,13 +9,25 @@ import xml.etree.ElementTree as ET
 from dataclasses import dataclass, field
 from pathlib import Path
 
+from patchwork import workspace
+
 IMAGE = "patchwork-sandbox:1"
 DOCKERFILE = Path(__file__).with_name("sandbox.Dockerfile")
 TEST_COMMAND = ["python", "-m", "pytest", "-q", "--tb=short", "-p", "no:cacheprovider", "tests"]
 COMMAND_TEXT = " ".join(TEST_COMMAND)
 REPORT_ARG = "--junitxml=/report/report.xml"
 OUTPUT_LIMIT = 4000
-SKIP = shutil.ignore_patterns("__pycache__", ".pytest_cache", "*.pyc")
+
+
+def _skip_excluded(ws: Path):
+    """copytree filter: leave secrets, Git data, dependencies and generated files out of the copy."""
+    root = ws.resolve()
+
+    def skip(folder: str, names: list[str]) -> list[str]:
+        base = Path(folder).resolve().relative_to(root)
+        return [name for name in names if workspace.is_excluded((base / name).as_posix())]
+
+    return skip
 
 
 class SandboxError(Exception):
@@ -134,7 +146,7 @@ def run_test_suite(ws: Path, timeout: int) -> SuiteResult:
 
     with tempfile.TemporaryDirectory() as tmp:
         copy = Path(tmp) / "work"
-        shutil.copytree(ws, copy, ignore=SKIP)
+        shutil.copytree(ws, copy, ignore=_skip_excluded(ws))
         report_dir = Path(tmp) / "report"
         report_dir.mkdir()
         report_dir.chmod(0o777)
