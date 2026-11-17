@@ -38,6 +38,9 @@ def main() -> None:
     word_counts = Counter(words_list)
     top_words = word_counts.most_common(3)
 
+    once_words = sum(1 for count in word_counts.values() if count == 1)
+    print(f"Words appearing exactly once: {once_words}")
+
     print("Top 3 words:")
     if not top_words:
         print("  (no words found)")
