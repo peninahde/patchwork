@@ -4,15 +4,17 @@ import json
 from collections.abc import Callable
 from dataclasses import dataclass
 
-from patchwork import openrouter, tools, tracing
+from patchwork import openrouter, sandbox, tools, tracing
 
 SYSTEM_PROMPT = """You are the coding agent inside patchwork. You change Python code in the user's workspace using tools.
 - Read a file with read_file before changing it.
 - Change files only with apply_diff, sending a unified diff with '--- a/<path>' and '+++ b/<path>' headers
   and @@ hunks with 3 unchanged context lines copied exactly from the file.
   Line numbers shown by read_file are not part of the file.
+- After every successful patch the full test suite runs automatically. You can also run it with run_tests.
+- The tests under tests/ cannot be changed. If tests fail, read the failure and fix the program, not the tests.
 - If a tool returns an error, fix the problem and try again.
-- When the change is done, reply with a one or two sentence summary and no tool call."""
+- When the change is done and the tests pass, reply with a one or two sentence summary and no tool call."""
 
 
 @dataclass
@@ -21,6 +23,7 @@ class RunResult:
     limit: int
     stop_reason: str
     final_text: str
+    tests: sandbox.SuiteResult | None = None  # the last test run in this request
 
 
 @tracing.task(name="model_call")
@@ -41,7 +44,7 @@ def run_tool_traced(ctx: tools.ToolContext, name: str, arguments: str) -> str:
 def describe_call(name: str, arguments: str) -> str:
     """Short form of a tool call for the terminal, without the diff body."""
     try:
-        path = json.loads(arguments).get("path", "?")
+        path = json.loads(arguments or "{}").get("path", "")
     except (json.JSONDecodeError, AttributeError):
         path = "?"
     return f"{name}({path})"
@@ -60,20 +63,22 @@ def run_request(
     @tracing.workflow(name="patchwork_request")
     def run(request: str) -> RunResult:
         messages.append({"role": "user", "content": request})
+        ctx.tests_hash = sandbox.tests_fingerprint(ctx.ws)
+        ctx.last_test = None
         calls = 0
         while True:
             if calls >= max_calls:
-                return RunResult(calls, max_calls, "call limit reached", "")
+                return RunResult(calls, max_calls, "call limit reached", "", ctx.last_test)
             calls += 1
             log(f"model call {calls}/{max_calls}")
             try:
                 reply = call_model(model, messages)
             except openrouter.OpenRouterError as exc:
-                return RunResult(calls, max_calls, f"model call failed ({exc})", "")
+                return RunResult(calls, max_calls, f"model call failed ({exc})", "", ctx.last_test)
             messages.append(reply.message)
 
             if not reply.tool_calls:
-                return RunResult(calls, max_calls, "model finished", reply.text)
+                return RunResult(calls, max_calls, "model finished", reply.text, ctx.last_test)
 
             for call in reply.tool_calls:
                 name = call.get("function", {}).get("name", "")

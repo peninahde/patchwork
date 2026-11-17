@@ -2,8 +2,6 @@
 
 import re
 import shutil
-import subprocess
-import sys
 import tempfile
 import time
 from collections.abc import Callable
@@ -18,7 +16,7 @@ from rich.prompt import Confirm, Prompt
 from rich.syntax import Syntax
 from rich.table import Table
 
-from patchwork import agent, openrouter, patches, tools, tracing, workspace
+from patchwork import agent, openrouter, patches, sandbox, tools, tracing, workspace
 
 console = Console()
 app = typer.Typer(
@@ -187,6 +185,18 @@ def ask_to_apply(patch: str) -> bool:
     return Confirm.ask("Apply this patch?")
 
 
+def print_test_run(result: sandbox.SuiteResult) -> None:
+    """Print the command, the counts and every failing test with its message."""
+    console.print(f"  tests: {result.command}  (timeout {result.timeout}s, docker sandbox, no network)")
+    if result.status == "unverified":
+        console.print(f"         [yellow]UNVERIFIED: {result.reason}[/yellow]")
+        return
+    color = "green" if result.status == "passed" else "red"
+    console.print(f"         [{color}]{result.passed} passed, {result.failed} failed[/{color}]")
+    for name, message in result.failures:
+        console.print(f"         [red]FAILED {name}: {message}[/red]")
+
+
 def approve_patch(path: str, patch: str) -> bool:
     """Approval step for the apply_diff tool."""
     console.print(f"The model wants to change [bold]{path}[/bold]:")
@@ -226,6 +236,7 @@ def main(
     ),
     auto: bool = typer.Option(False, "--auto", help="Apply patches without asking for approval."),
     max_calls: int = typer.Option(10, "--max-calls", help="Maximum model calls per request."),
+    test_timeout: int = typer.Option(30, "--test-timeout", help="Seconds before a test run is stopped."),
 ) -> None:
     """Start patchwork in a workspace folder and type what you want to build or change.
 
@@ -235,8 +246,8 @@ def main(
     if ctx.invoked_subcommand is not None:
         return
 
-    if max_calls < 1:
-        console.print("[red]--max-calls must be at least 1.[/red]")
+    if max_calls < 1 or test_timeout < 1:
+        console.print("[red]--max-calls and --test-timeout must be at least 1.[/red]")
         raise typer.Exit(1)
 
     ws = workspace_dir.resolve()
@@ -252,14 +263,18 @@ def main(
         Panel(
             f"[bold]patchwork[/bold]\nmodel: {model}\nworkspace: {ws}\n"
             f"patches: {'automatic' if auto else 'approve each'}\n"
-            f"model call limit: {max_calls} per request\ntracing: {tracing_status}",
+            f"model call limit: {max_calls} per request\n"
+            f"tests: {sandbox.COMMAND_TEXT}\n"
+            f"test timeout: {test_timeout}s (docker sandbox, no network)\ntracing: {tracing_status}",
             title="patchwork",
             expand=False,
         )
     )
     console.print("Type a request, '/apply <patch file>', or 'exit' to quit.\n")
 
-    tool_ctx = tools.ToolContext(ws=ws, approve=None if auto else approve_patch)
+    tool_ctx = tools.ToolContext(
+        ws=ws, approve=None if auto else approve_patch, test_timeout=test_timeout, on_test=print_test_run
+    )
     agent_messages = [{"role": "system", "content": agent.SYSTEM_PROMPT}]
     current_file = workspace.find_program_file(ws)
 
@@ -287,9 +302,12 @@ def main(
         result = agent.run_request(model, agent_messages, request, tool_ctx, max_calls, console.print)
         if result.final_text:
             console.print(f"\n[bold]model:[/bold] {result.final_text}")
-        console.print(
-            f"[bold]Model calls: {result.calls} / {result.limit} (stopped: {result.stop_reason})[/bold]\n"
-        )
+        console.print(f"[bold]Model calls: {result.calls} / {result.limit} (stopped: {result.stop_reason})[/bold]")
+        if result.tests is None:
+            console.print("[bold]Tests: not run (no edit made)[/bold]\n")
+        else:
+            color = {"passed": "green", "failed": "red"}.get(result.tests.status, "yellow")
+            console.print(f"[bold {color}]Tests: {result.tests.summary()}[/bold {color}]\n")
 
 
 DEFAULT_REQUEST = (
@@ -298,16 +316,18 @@ DEFAULT_REQUEST = (
 )
 
 
-def run_change_test(test: Path, program: Path) -> tuple[str, str]:
-    """Run the change's test script against one result. Returns (PASS/FAIL, detail)."""
+def run_change_test(test: Path, ws: Path, file_name: str) -> tuple[str, str]:
+    """Run the change's test script on one result, inside the sandbox. Returns (PASS/FAIL, detail)."""
+    shutil.copy(test, ws / test.name)
     try:
-        result = subprocess.run(
-            [sys.executable, str(test), str(program)], capture_output=True, text=True, timeout=30
-        )
-    except subprocess.TimeoutExpired:
+        sandbox.ensure_image()
+        code, output, timed_out = sandbox.run_command(ws, ["python", test.name, file_name], timeout=30)
+    except sandbox.SandboxError as exc:
+        return "UNVERIFIED", str(exc)
+    if timed_out:
         return "FAIL", "test timed out"
-    detail = (result.stdout + result.stderr).strip().splitlines()
-    return ("PASS" if result.returncode == 0 else "FAIL"), (detail[-1] if detail else "")
+    lines = output.strip().splitlines()
+    return ("PASS" if code == 0 else "FAIL"), (lines[-1] if lines else "")
 
 
 def show(value: float | int | None, fmt: str) -> str:
@@ -347,7 +367,7 @@ def compare(
             console.print(f"Running the {mode} request...")
             outcome, _ = run_edit(model, messages, ws, file_name, request, mode, lambda patch: True)
             if outcome.ok:
-                test_result, detail = run_change_test(test, ws / file_name)
+                test_result, detail = run_change_test(test.resolve(), ws, file_name)
             else:
                 test_result, detail = "FAILED EDIT", outcome.reason
             console.print(f"{mode}: {test_result} {detail}")

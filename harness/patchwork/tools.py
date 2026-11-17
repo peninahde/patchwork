@@ -5,7 +5,7 @@ from collections.abc import Callable
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from patchwork import patches, workspace
+from patchwork import patches, sandbox, workspace
 
 TOOL_SCHEMAS = [
     {
@@ -33,7 +33,8 @@ TOOL_SCHEMAS = [
             "description": (
                 "Change a file by applying a unified diff. Use '--- a/<path>' and '+++ b/<path>' headers "
                 "and @@ hunks with 3 unchanged context lines copied exactly from the file. "
-                "The file must have been read with read_file first."
+                "The file must have been read with read_file first. Files under tests/ cannot be changed. "
+                "After a successful patch the full test suite runs and its result is included."
             ),
             "parameters": {
                 "type": "object",
@@ -43,6 +44,17 @@ TOOL_SCHEMAS = [
                 },
                 "required": ["path", "diff"],
             },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "run_tests",
+            "description": (
+                "Run the full unit test suite in an isolated sandbox. "
+                "Returns the test command, its exit status, pass/fail counts and the test output."
+            ),
+            "parameters": {"type": "object", "properties": {}},
         },
     },
 ]
@@ -57,6 +69,10 @@ class ToolContext:
     ws: Path
     approve: Callable[[str, str], bool] | None  # None means automatic edits
     read_hashes: dict[str, str] = field(default_factory=dict)
+    test_timeout: int = 30
+    on_test: Callable[[sandbox.SuiteResult], None] | None = None  # prints each test run
+    tests_hash: str | None = None  # fingerprint of tests/ at the start of the request
+    last_test: sandbox.SuiteResult | None = None
 
 
 class ToolError(Exception):
@@ -100,8 +116,30 @@ def read_file(ctx: ToolContext, args: dict) -> str:
     return patches.with_line_numbers(content)
 
 
+def _is_test_file(rel: str) -> bool:
+    return rel == "tests" or rel.startswith("tests/")
+
+
+def run_suite(ctx: ToolContext) -> sandbox.SuiteResult:
+    """Run the full test suite, unless the tests changed since the request started."""
+    if ctx.tests_hash is not None and sandbox.tests_fingerprint(ctx.ws) != ctx.tests_hash:
+        result = sandbox.SuiteResult("unverified", ctx.test_timeout, reason="tests were modified during the run")
+    else:
+        result = sandbox.run_test_suite(ctx.ws, ctx.test_timeout)
+    ctx.last_test = result
+    if ctx.on_test is not None:
+        ctx.on_test(result)
+    return result
+
+
+def run_tests(ctx: ToolContext, args: dict) -> str:
+    return run_suite(ctx).for_model()
+
+
 def apply_diff(ctx: ToolContext, args: dict) -> str:
     rel = _workspace_file(ctx, args["path"])
+    if _is_test_file(rel):
+        raise ToolError(f"'{rel}' is a test file. Tests cannot be changed; change the program instead.")
     if rel not in ctx.read_hashes:
         raise ToolError(f"Read '{rel}' with read_file before changing it.")
     expected_hash = ctx.read_hashes[rel]
@@ -119,12 +157,14 @@ def apply_diff(ctx: ToolContext, args: dict) -> str:
     except patches.PatchError as exc:
         raise ToolError(f"Patch rejected, {rel} unchanged: {exc}") from exc
     ctx.read_hashes[rel] = patches.file_hash(new_content)
-    return f"Patch applied. {rel} now has {len(new_content.splitlines())} lines."
+    tests = run_suite(ctx)
+    return f"Patch applied. {rel} now has {len(new_content.splitlines())} lines.\n\n{tests.for_model()}"
 
 
 HANDLERS = {
     "read_file": (read_file, ["path"]),
     "apply_diff": (apply_diff, ["path", "diff"]),
+    "run_tests": (run_tests, []),
 }
 
 
