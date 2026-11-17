@@ -1,7 +1,7 @@
 """Direct calls to the OpenRouter chat completions API."""
 
 import os
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 
 import httpx
 
@@ -21,25 +21,31 @@ class ChatResult:
     cost: float | None
     reasoning_tokens: int | None = None
     provider: str | None = None
+    tool_calls: list[dict] = field(default_factory=list)
+    message: dict = field(default_factory=dict)
 
 
-def chat(model: str, messages: list[dict], timeout: float = 120.0) -> ChatResult:
-    """Send the conversation to the model and return the reply with its usage."""
+def chat(
+    model: str, messages: list[dict], tools: list[dict] | None = None, timeout: float = 120.0
+) -> ChatResult:
+    """Send the conversation (and optional tool definitions) and return the reply with its usage."""
     api_key = os.environ.get("OPENROUTER_API_KEY")
     if not api_key:
         raise OpenRouterError("OPENROUTER_API_KEY is not set (add it to .env).")
+
+    # Prefer the cheapest provider; fallbacks to others stay allowed.
+    provider: dict = {"sort": "price"}
+    body: dict = {"model": model, "messages": messages, "usage": {"include": True}, "provider": provider}
+    if tools:
+        body["tools"] = tools
+        # Only route to providers that support tool calling for this model.
+        provider["require_parameters"] = True
 
     try:
         response = httpx.post(
             API_URL,
             headers={"Authorization": f"Bearer {api_key}"},
-            json={
-                "model": model,
-                "messages": messages,
-                "usage": {"include": True},
-                # Prefer the cheapest provider; fallbacks to others stay allowed.
-                "provider": {"sort": "price"},
-            },
+            json=body,
             timeout=timeout,
         )
     except httpx.HTTPError as exc:
@@ -52,9 +58,11 @@ def chat(model: str, messages: list[dict], timeout: float = 120.0) -> ChatResult
     if "error" in data:
         raise OpenRouterError(str(data["error"]))
     try:
-        text = data["choices"][0]["message"]["content"] or ""
+        message = data["choices"][0]["message"]
     except (KeyError, IndexError) as exc:
         raise OpenRouterError(f"Unexpected response shape: {data}") from exc
+    text = message.get("content") or ""
+    tool_calls = message.get("tool_calls") or []
 
     usage = data.get("usage") or {}
     details = usage.get("completion_tokens_details") or {}
@@ -64,4 +72,6 @@ def chat(model: str, messages: list[dict], timeout: float = 120.0) -> ChatResult
         cost=usage.get("cost"),
         reasoning_tokens=details.get("reasoning_tokens"),
         provider=data.get("provider"),
+        tool_calls=tool_calls,
+        message={"role": "assistant", "content": text, **({"tool_calls": tool_calls} if tool_calls else {})},
     )

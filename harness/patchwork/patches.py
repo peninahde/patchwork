@@ -81,6 +81,7 @@ def apply_patch(ws: Path, filename: str, patch: str, expected_hash: str, dry_run
     strip = _strip_level(patch)
     with tempfile.TemporaryDirectory() as tmp:
         tmp_dir = Path(tmp)
+        (tmp_dir / filename).parent.mkdir(parents=True, exist_ok=True)
         (tmp_dir / filename).write_text(current)
         patch_file = tmp_dir / "change.diff"
         patch_file.write_text(patch)

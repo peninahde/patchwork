@@ -18,7 +18,7 @@ from rich.prompt import Confirm, Prompt
 from rich.syntax import Syntax
 from rich.table import Table
 
-from patchwork import openrouter, patches, workspace
+from patchwork import agent, openrouter, patches, tools, tracing, workspace
 
 console = Console()
 app = typer.Typer(
@@ -187,6 +187,12 @@ def ask_to_apply(patch: str) -> bool:
     return Confirm.ask("Apply this patch?")
 
 
+def approve_patch(path: str, patch: str) -> bool:
+    """Approval step for the apply_diff tool."""
+    console.print(f"The model wants to change [bold]{path}[/bold]:")
+    return ask_to_apply(patch)
+
+
 def apply_patch_file(ws: Path, current_file: str | None, patch_path: str) -> None:
     """Handle '/apply <file>': run a patch file through the same checks."""
     if current_file is None:
@@ -218,9 +224,8 @@ def main(
     model: str = typer.Option(
         None, "--model", "-m", help="OpenRouter model ID, e.g. deepseek/deepseek-v4.1-flash-1017."
     ),
-    edit_mode: str = typer.Option(
-        "diff", "--edit-mode", "-e", help="How the model edits an existing file: diff or whole."
-    ),
+    auto: bool = typer.Option(False, "--auto", help="Apply patches without asking for approval."),
+    max_calls: int = typer.Option(10, "--max-calls", help="Maximum model calls per request."),
 ) -> None:
     """Start patchwork in a workspace folder and type what you want to build or change.
 
@@ -230,8 +235,8 @@ def main(
     if ctx.invoked_subcommand is not None:
         return
 
-    if edit_mode not in {"diff", "whole"}:
-        console.print("[red]--edit-mode must be 'diff' or 'whole'.[/red]")
+    if max_calls < 1:
+        console.print("[red]--max-calls must be at least 1.[/red]")
         raise typer.Exit(1)
 
     ws = workspace_dir.resolve()
@@ -242,16 +247,20 @@ def main(
     if not model:
         model = Prompt.ask("Model (OpenRouter ID)")
 
+    tracing_status = tracing.start()
     console.print(
         Panel(
-            f"[bold]patchwork[/bold]\nmodel: {model}\nworkspace: {ws}\nedit mode: {edit_mode}",
+            f"[bold]patchwork[/bold]\nmodel: {model}\nworkspace: {ws}\n"
+            f"patches: {'automatic' if auto else 'approve each'}\n"
+            f"model call limit: {max_calls} per request\ntracing: {tracing_status}",
             title="patchwork",
             expand=False,
         )
     )
     console.print("Type a request, '/apply <patch file>', or 'exit' to quit.\n")
 
-    messages = [{"role": "system", "content": SYSTEM_PROMPT}]
+    tool_ctx = tools.ToolContext(ws=ws, approve=None if auto else approve_patch)
+    agent_messages = [{"role": "system", "content": agent.SYSTEM_PROMPT}]
     current_file = workspace.find_program_file(ws)
 
     while True:
@@ -264,13 +273,23 @@ def main(
             apply_patch_file(ws, current_file, request.removeprefix("/apply ").strip())
             continue
 
-        outcome, written = run_edit(model, messages, ws, current_file, request, edit_mode, ask_to_apply)
-        if not outcome.ok:
-            console.print(f"[red]No change made: {outcome.reason}[/red]\n")
+        if current_file is None:
+            # No program yet: create it as one whole file.
+            create_messages = [{"role": "system", "content": SYSTEM_PROMPT}]
+            outcome, written = run_edit(model, create_messages, ws, None, request, "whole", ask_to_apply)
+            if not outcome.ok:
+                console.print(f"[red]No file written: {outcome.reason}[/red]\n")
+                continue
+            current_file = written
+            console.print(f"[green]{outcome.reason} {written}[/green]\n")
             continue
-        current_file = written
-        line_count = len(workspace.read_file(ws, written).splitlines())
-        console.print(f"[green]{outcome.reason} {written} now has {line_count} lines.[/green]\n")
+
+        result = agent.run_request(model, agent_messages, request, tool_ctx, max_calls, console.print)
+        if result.final_text:
+            console.print(f"\n[bold]model:[/bold] {result.final_text}")
+        console.print(
+            f"[bold]Model calls: {result.calls} / {result.limit} (stopped: {result.stop_reason})[/bold]\n"
+        )
 
 
 DEFAULT_REQUEST = (

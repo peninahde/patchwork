@@ -26,6 +26,9 @@ def main() -> None:
     print(f"Lines: {lines}")
     print(f"Characters: {characters}")
 
+    unique_words = len(set(words_list))
+    print(f"Unique words: {unique_words}")
+
     if words_list:
         average_length = sum(len(word) for word in words_list) / len(words_list)
     else:

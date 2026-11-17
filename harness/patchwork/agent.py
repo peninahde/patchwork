@@ -1,0 +1,86 @@
+"""The tool loop: call the model, run the tools it asks for, repeat until it stops."""
+
+import json
+from collections.abc import Callable
+from dataclasses import dataclass
+
+from patchwork import openrouter, tools, tracing
+
+SYSTEM_PROMPT = """You are the coding agent inside patchwork. You change Python code in the user's workspace using tools.
+- Read a file with read_file before changing it.
+- Change files only with apply_diff, sending a unified diff with '--- a/<path>' and '+++ b/<path>' headers
+  and @@ hunks with 3 unchanged context lines copied exactly from the file.
+  Line numbers shown by read_file are not part of the file.
+- If a tool returns an error, fix the problem and try again.
+- When the change is done, reply with a one or two sentence summary and no tool call."""
+
+
+@dataclass
+class RunResult:
+    calls: int
+    limit: int
+    stop_reason: str
+    final_text: str
+
+
+@tracing.task(name="model_call")
+def call_model(model: str, messages: list[dict]) -> openrouter.ChatResult:
+    return openrouter.chat(model, messages, tools=tools.TOOL_SCHEMAS)
+
+
+def run_tool_traced(ctx: tools.ToolContext, name: str, arguments: str) -> str:
+    """Run one tool inside its own trace span. Only the arguments and result are recorded."""
+
+    @tracing.tool(name=name)
+    def run(arguments: str) -> str:
+        return tools.run_tool(ctx, name, arguments)
+
+    return run(arguments)
+
+
+def describe_call(name: str, arguments: str) -> str:
+    """Short form of a tool call for the terminal, without the diff body."""
+    try:
+        path = json.loads(arguments).get("path", "?")
+    except (json.JSONDecodeError, AttributeError):
+        path = "?"
+    return f"{name}({path})"
+
+
+def run_request(
+    model: str,
+    messages: list[dict],
+    request: str,
+    ctx: tools.ToolContext,
+    max_calls: int,
+    log: Callable[[str], None],
+) -> RunResult:
+    """Handle one user request with the tool loop, as one Respan workflow trace."""
+
+    @tracing.workflow(name="patchwork_request")
+    def run(request: str) -> RunResult:
+        messages.append({"role": "user", "content": request})
+        calls = 0
+        while True:
+            if calls >= max_calls:
+                return RunResult(calls, max_calls, "call limit reached", "")
+            calls += 1
+            log(f"model call {calls}/{max_calls}")
+            try:
+                reply = call_model(model, messages)
+            except openrouter.OpenRouterError as exc:
+                return RunResult(calls, max_calls, f"model call failed ({exc})", "")
+            messages.append(reply.message)
+
+            if not reply.tool_calls:
+                return RunResult(calls, max_calls, "model finished", reply.text)
+
+            for call in reply.tool_calls:
+                name = call.get("function", {}).get("name", "")
+                arguments = call.get("function", {}).get("arguments", "")
+                log(f"  tool: {describe_call(name, arguments)}")
+                result = run_tool_traced(ctx, name, arguments)
+                log(f"  result: {result.splitlines()[0] if result else ''}")
+                messages.append({"role": "tool", "tool_call_id": call.get("id", ""), "content": result})
+
+    return run(request)
