@@ -8,7 +8,8 @@ from pathlib import Path
 
 from patchwork import patches, sandbox, workspace
 
-MAX_READ_LINES = 200
+MAX_READ_FILE_LINES = 30  # read_file only returns whole files up to this size
+MAX_READ_LINES = 40  # read_lines returns at most this many lines per call
 MAX_SEARCH_HITS = 50
 MAX_LINE_LENGTH = 200
 
@@ -18,9 +19,9 @@ TOOL_SCHEMAS = [
         "function": {
             "name": "read_file",
             "description": (
-                "Read a file in the workspace. Returns its content with line numbers "
+                f"Read a whole file of at most {MAX_READ_FILE_LINES} lines. Returns its content with line numbers "
                 "(the numbers are for reference only and are not part of the file). "
-                "You must read a file before changing it."
+                "For larger files, locate code with search_text and read it with read_lines."
             ),
             "parameters": {
                 "type": "object",
@@ -180,6 +181,12 @@ def _clean_diff(diff: str) -> str:
 def read_file(ctx: ToolContext, args: dict) -> str:
     rel = _workspace_file(ctx, args["path"])
     content = workspace.read_file(ctx.ws, rel)
+    line_count = len(content.splitlines())
+    if line_count > MAX_READ_FILE_LINES:
+        raise ToolError(
+            f"'{rel}' has {line_count} lines; read_file only returns files of up to {MAX_READ_FILE_LINES} lines. "
+            f"Use search_text to find the relevant part, then read_lines (up to {MAX_READ_LINES} lines per call)."
+        )
     ctx.read_hashes[rel] = patches.file_hash(content)
     return patches.with_line_numbers(content)
 

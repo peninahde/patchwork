@@ -8,8 +8,8 @@ from patchwork import openrouter, sandbox, tools, tracing
 
 SYSTEM_PROMPT = """You are the coding agent inside patchwork. You change Python code in the user's workspace using tools.
 - Find the code yourself: use list_files to see the project, then locate the relevant code with
-  search_text and read only those lines with read_lines. Use read_file only for a small file you need
-  in full. Read a file (read_lines or read_file) before changing it.
+  search_text and read only those lines with read_lines. read_file only works for small files.
+  Read a file (read_lines or read_file) before changing it.
 - Change files only with apply_diff, sending a unified diff with '--- a/<path>' and '+++ b/<path>' headers
   and @@ hunks with 3 unchanged context lines copied exactly from the file.
   Line numbers shown by read_file and read_lines are not part of the file.
