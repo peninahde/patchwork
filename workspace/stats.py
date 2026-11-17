@@ -4,6 +4,9 @@ import re
 from collections import Counter
 
 
+FILLER_WORDS = frozenset({"the", "a", "an", "and", "of", "to", "in"})
+
+
 def count_words(text: str) -> int:
     """Return the number of whitespace-separated words in text."""
     return len(text.split())
@@ -22,6 +25,16 @@ def count_characters(text: str) -> int:
 def extract_words(text: str) -> list[str]:
     """Return the lowercase words found in text."""
     return re.findall(r"\w+", text.lower())
+
+
+def remove_filler_words(words: list[str]) -> list[str]:
+    """Return words with the filler words left out."""
+    return [word for word in words if word not in FILLER_WORDS]
+
+
+def count_filler_words(words: list[str]) -> int:
+    """Return how many filler words occur in words."""
+    return sum(1 for word in words if word in FILLER_WORDS)
 
 
 def count_unique_words(words: list[str]) -> int:
