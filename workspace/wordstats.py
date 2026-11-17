@@ -3,6 +3,49 @@ import sys
 from collections import Counter
 
 
+def count_words(text: str) -> int:
+    """Return the number of whitespace-separated words in text."""
+    return len(text.split())
+
+
+def count_lines(text: str) -> int:
+    """Return the number of lines in text."""
+    return len(text.splitlines())
+
+
+def count_characters(text: str) -> int:
+    """Return the number of characters in text."""
+    return len(text)
+
+
+def extract_words(text: str) -> list[str]:
+    """Return the lowercase words found in text."""
+    return re.findall(r"\w+", text.lower())
+
+
+def count_unique_words(words: list[str]) -> int:
+    """Return the number of distinct words."""
+    return len(set(words))
+
+
+def average_word_length(words: list[str]) -> float:
+    """Return the mean word length, or 0.0 when there are no words."""
+    if not words:
+        return 0.0
+    return sum(len(word) for word in words) / len(words)
+
+
+def count_words_appearing_once(words: list[str]) -> int:
+    """Return how many words occur exactly once."""
+    word_counts = Counter(words)
+    return sum(1 for count in word_counts.values() if count == 1)
+
+
+def top_words(words: list[str], n: int = 3) -> list[tuple[str, int]]:
+    """Return the n most common (word, count) pairs."""
+    return Counter(words).most_common(n)
+
+
 def main() -> None:
     if len(sys.argv) != 2:
         print(f"Usage: python {sys.argv[0]} <text_file>")
@@ -17,35 +60,27 @@ def main() -> None:
         print(f"Error reading {path}: {error}")
         raise SystemExit(1)
 
-    words = len(text.split())
-    lines = len(text.splitlines())
-    characters = len(text)
-    words_list = re.findall(r"\w+", text.lower())
+    words = count_words(text)
+    lines = count_lines(text)
+    characters = count_characters(text)
+    words_list = extract_words(text)
 
     print(f"Words: {words}")
     print(f"Lines: {lines}")
     print(f"Characters: {characters}")
 
-    unique_words = len(set(words_list))
-    print(f"Unique words: {unique_words}")
+    print(f"Unique words: {count_unique_words(words_list)}")
 
-    if words_list:
-        average_length = sum(len(word) for word in words_list) / len(words_list)
-    else:
-        average_length = 0.0
-    print(f"Average word length: {average_length:.2f}")
+    print(f"Average word length: {average_word_length(words_list):.2f}")
 
-    word_counts = Counter(words_list)
-    top_words = word_counts.most_common(3)
-
-    once_words = sum(1 for count in word_counts.values() if count == 1)
-    print(f"Words appearing exactly once: {once_words}")
+    print(f"Words appearing exactly once: {count_words_appearing_once(words_list)}")
 
     print("Top 3 words:")
-    if not top_words:
+    most_common = top_words(words_list)
+    if not most_common:
         print("  (no words found)")
     else:
-        for word, count in top_words:
+        for word, count in most_common:
             print(f"  {word}: {count}")
 
 
