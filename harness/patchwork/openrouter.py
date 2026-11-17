@@ -26,7 +26,11 @@ class ChatResult:
 
 
 def chat(
-    model: str, messages: list[dict], tools: list[dict] | None = None, timeout: float = 120.0
+    model: str,
+    messages: list[dict],
+    tools: list[dict] | None = None,
+    timeout: float = 120.0,
+    tool_choice: dict | None = None,
 ) -> ChatResult:
     """Send the conversation (and optional tool definitions) and return the reply with its usage."""
     api_key = os.environ.get("OPENROUTER_API_KEY")
@@ -38,6 +42,8 @@ def chat(
     body: dict = {"model": model, "messages": messages, "usage": {"include": True}, "provider": provider}
     if tools:
         body["tools"] = tools
+        if tool_choice is not None:
+            body["tool_choice"] = tool_choice
         # Only route to providers that support tool calling for this model.
         provider["require_parameters"] = True
 

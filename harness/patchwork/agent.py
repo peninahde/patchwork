@@ -7,8 +7,9 @@ from dataclasses import dataclass
 from patchwork import openrouter, sandbox, tools, tracing
 
 SYSTEM_PROMPT = """You are the coding agent inside patchwork. You change Python code in the user's workspace using tools.
-- Find the code yourself: use list_files to see the project, then locate the relevant code with
-  search_text and read only those lines with read_lines. read_file only works for small files.
+- Find the code yourself: start by searching for the key terms in the request (option names, output
+  labels, function names) with search_text, use list_files to see the project, and read the lines the
+  hits point to with read_lines. read_file only works for small files.
   Read a file (read_lines or read_file) before changing it.
 - Change files only with apply_diff, sending a unified diff with '--- a/<path>' and '+++ b/<path>' headers
   and @@ hunks with 3 unchanged context lines copied exactly from the file.
@@ -29,9 +30,14 @@ class RunResult:
     tests: sandbox.SuiteResult | None = None  # the last test run in this request
 
 
+# The first model call of every request must be a search, so each run starts by
+# locating code from the request's own words instead of reading whole files.
+FIRST_CALL_TOOL = {"type": "function", "function": {"name": "search_text"}}
+
+
 @tracing.task(name="model_call")
-def call_model(model: str, messages: list[dict]) -> openrouter.ChatResult:
-    return openrouter.chat(model, messages, tools=tools.TOOL_SCHEMAS)
+def call_model(model: str, messages: list[dict], tool_choice: dict | None = None) -> openrouter.ChatResult:
+    return openrouter.chat(model, messages, tools=tools.TOOL_SCHEMAS, tool_choice=tool_choice)
 
 
 def run_tool_traced(ctx: tools.ToolContext, name: str, arguments: str) -> str:
@@ -84,7 +90,7 @@ def run_request(
             calls += 1
             log(f"model call {calls}/{max_calls}")
             try:
-                reply = call_model(model, messages)
+                reply = call_model(model, messages, FIRST_CALL_TOOL if calls == 1 else None)
             except openrouter.OpenRouterError as exc:
                 return RunResult(calls, max_calls, f"model call failed ({exc})", "", ctx.last_test)
             messages.append(reply.message)

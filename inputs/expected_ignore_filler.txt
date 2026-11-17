@@ -1,0 +1,11 @@
+Words: 6
+Lines: 2
+Characters: 23
+Unique words: 4
+Filler words skipped: 2
+Average word length: 2.83
+Words appearing exactly once: 4
+Top 3 words:
+  cat: 1
+  sat: 1
+  on: 1
