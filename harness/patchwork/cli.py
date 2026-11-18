@@ -24,8 +24,31 @@ from rich.table import Table
 from patchwork import agent, codeindex, models, openrouter, patches, sandbox, textsearch, tools, tracing, workspace
 
 console = Console()
+GETTING_STARTED = """[bold]Getting started[/bold] (from the repository root)
+
+[bold]Needs:[/bold] Python 3.11-3.13, uv, Docker Desktop (running), ripgrep (rg), Git.
+
+[bold]1. Install:[/bold] uv sync, then source .venv/bin/activate
+
+[bold]2. Keys:[/bold] copy .env.example to .env and fill in OPENROUTER_API_KEY (and RESPAN_API_KEY for traces).
+
+[bold]3. Check the test sandbox:[/bold] patchwork sandbox-check
+
+[bold]4. Start:[/bold] cd workspace, then patchwork -m deepseek/deepseek-v4.1-flash-1017
+  Options: --auto, --max-calls N, --budget USD, --test-timeout S, --reasoning low|medium|high.
+  In a session: /undo, /changes, /model <id>, /apply <patch file>, exit.
+
+[bold]Other commands:[/bold]
+  patchwork compare -m <model>             whole-file vs diff edit, from the repo root
+  patchwork find "<what the code does>"    search code by meaning, from workspace/
+  patchwork lookup-eval                    grep vs embeddings on inputs/lookup_questions.json, from workspace/
+  patchwork model-compare -m <a> -m <b>    two models + acceptance test, from the repo root
+"""
+
 app = typer.Typer(
-    help="patchwork: a terminal coding assistant that writes code in your workspace folder.",
+    help="patchwork: a terminal coding agent that edits, tests and searches code in your workspace folder.",
+    epilog=GETTING_STARTED,
+    rich_markup_mode="rich",
     add_completion=False,
 )
 
