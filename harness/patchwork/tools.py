@@ -7,8 +7,8 @@ from pathlib import Path
 
 from patchwork import codeindex, patches, sandbox, textsearch, workspace
 
-MAX_READ_FILE_LINES = 30  # read_file only returns whole files up to this size
-MAX_READ_LINES = 40  # read_lines returns at most this many lines per call
+MAX_READ_FILE_LINES = 150  # read_file only returns whole files up to this size
+MAX_READ_LINES = 120  # read_lines returns at most this many lines per call
 MAX_SEARCH_HITS = 50
 MAX_LINE_LENGTH = 200
 
@@ -151,6 +151,7 @@ class ToolContext:
     on_test: Callable[[sandbox.SuiteResult], None] | None = None  # prints each test run
     tests_hash: str | None = None  # fingerprint of tests/ at the start of the request
     last_test: sandbox.SuiteResult | None = None
+    last_tested_hash: str | None = None
     # One checkpoint per request: {file: content before the request changed it, or None if it was created}.
     checkpoints: list[dict[str, str | None]] = field(default_factory=list)
 
@@ -291,7 +292,9 @@ def search_text(ctx: ToolContext, args: dict) -> str:
     except textsearch.TextSearchError as exc:
         raise ToolError(str(exc)) from exc
     if not found:
-        return f"No matches for {args['pattern']!r}."
+        # Save the model a call: when a search misses, show what the project contains.
+        listing = ", ".join(f for f in workspace.list_files(ctx.ws) if not f.startswith("tests/"))
+        return f"No matches for {args['pattern']!r}. Program files: {listing}"
     hits = []
     for path, number, text in found:
         if len(text) > MAX_LINE_LENGTH:
@@ -327,6 +330,11 @@ def _is_test_file(rel: str) -> bool:
     return rel == "tests" or rel.startswith("tests/")
 
 
+def _program_fingerprint(ctx: ToolContext) -> str:
+    """Hash of every workspace file, to know whether anything changed since the last test run."""
+    return patches.file_hash("".join(f"{k}\0{v}\0" for k, v in sorted(workspace.snapshot(ctx.ws).items())))
+
+
 def run_suite(ctx: ToolContext) -> sandbox.SuiteResult:
     """Run the full test suite, unless the tests changed since the request started."""
     if ctx.tests_hash is not None and sandbox.tests_fingerprint(ctx.ws) != ctx.tests_hash:
@@ -334,12 +342,16 @@ def run_suite(ctx: ToolContext) -> sandbox.SuiteResult:
     else:
         result = sandbox.run_test_suite(ctx.ws, ctx.test_timeout)
     ctx.last_test = result
+    ctx.last_tested_hash = _program_fingerprint(ctx)
     if ctx.on_test is not None:
         ctx.on_test(result)
     return result
 
 
 def run_tests(ctx: ToolContext, args: dict) -> str:
+    # The suite already ran after the last patch and nothing changed since: reuse that result.
+    if ctx.last_test is not None and ctx.last_tested_hash == _program_fingerprint(ctx):
+        return "Tests already ran after the last change and nothing changed since:\n" + ctx.last_test.for_model()
     return run_suite(ctx).for_model()
 
 

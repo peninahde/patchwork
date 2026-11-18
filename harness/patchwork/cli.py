@@ -322,6 +322,9 @@ def main(
     budget: float = typer.Option(
         None, "--budget", help="Stop a request once it has cost this many USD (checked before each model call)."
     ),
+    reasoning: str = typer.Option(
+        None, "--reasoning", help="Model thinking effort: low, medium or high (default: the model's own)."
+    ),
 ) -> None:
     """Start patchwork in a workspace folder and type what you want to build or change.
 
@@ -332,6 +335,9 @@ def main(
     if ctx.invoked_subcommand is not None:
         return
 
+    if reasoning not in (None, "low", "medium", "high"):
+        console.print("[red]--reasoning must be low, medium or high.[/red]")
+        raise typer.Exit(1)
     if max_calls < 1 or test_timeout < 1 or (budget is not None and budget <= 0):
         console.print("[red]--max-calls and --test-timeout must be at least 1, and --budget above 0.[/red]")
         raise typer.Exit(1)
@@ -349,6 +355,7 @@ def main(
             f"patches: {'automatic' if auto else 'approve each'}\n"
             f"model call limit: {max_calls} per request\n"
             f"budget: {'none' if budget is None else f'${budget:.4f} per request'}\n"
+            f"reasoning effort: {reasoning or 'model default'}\n"
             f"tests: {sandbox.COMMAND_TEXT}\n"
             f"test timeout: {test_timeout}s\nsandbox: {sandbox.SANDBOX_TEXT}\ntracing: {tracing_status}",
             title="patchwork",
@@ -396,7 +403,9 @@ def main(
             console.print(f"[green]{outcome.reason} {written}[/green]\n")
             continue
 
-        result = agent.run_request(model, agent_messages, request, tool_ctx, max_calls, console.print, budget)
+        result = agent.run_request(
+            model, agent_messages, request, tool_ctx, max_calls, console.print, budget, reasoning
+        )
         session_costs.append(result.cost)
         session_cost = None if None in session_costs else sum(session_costs)
         if result.final_text:
@@ -666,6 +675,7 @@ def model_compare(
     acceptance_dir: Path = typer.Option(Path("acceptance"), "--acceptance", help="Acceptance tests (kept outside)."),
     max_calls: int = typer.Option(20, "--max-calls", help="Model call limit, the same for both models."),
     test_timeout: int = typer.Option(30, "--test-timeout", help="Seconds before a test run is stopped."),
+    reasoning: str = typer.Option(None, "--reasoning", help="Thinking effort for both models: low, medium or high."),
 ) -> None:
     """Run the same request with two models from clean copies, then check both with the acceptance test.
 
@@ -691,7 +701,7 @@ def model_compare(
             ws = _checkout_workspace(base, Path(tmp))
             ctx = tools.ToolContext(ws=ws, approve=None, test_timeout=test_timeout, on_test=print_test_run)
             messages = [{"role": "system", "content": agent.SYSTEM_PROMPT}]
-            result = agent.run_request(model, messages, request, ctx, max_calls, console.print)
+            result = agent.run_request(model, messages, request, ctx, max_calls, console.print, None, reasoning)
             saved = run_root / _slug(model)
             shutil.copytree(ws, saved, ignore=sandbox._skip_excluded(ws))
         console.print(f"[bold]{model}: stopped: {result.stop_reason} after {result.calls} calls; saved to {saved}[/bold]")

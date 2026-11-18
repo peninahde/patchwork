@@ -8,19 +8,23 @@ from dataclasses import dataclass, field
 from patchwork import openrouter, sandbox, tools, tracing
 
 SYSTEM_PROMPT = """You are the coding agent inside patchwork. You change Python code in the user's workspace using tools.
+Work efficiently: every reply is a paid model call, and each request has a call limit.
+- Request several tools in ONE reply whenever you can (e.g. read two files at once, or patch two files at once).
 - Find the code yourself: start by searching for the key terms in the request (option names, output
-  labels, function names) with search_text, use list_files to see the project, and read the lines the
-  hits point to with read_lines. read_file only works for small files. When you do not know the
-  exact names, use search_code to find code by meaning.
-  Read a file (read_lines or read_file) before changing it.
+  labels, function names) with search_text. Read only the files you will change, in full with read_file
+  (up to 150 lines) or in part with read_lines. When you do not know the exact names, use search_code
+  to find code by meaning. Do not read tests unless they fail or the request is about them.
+- Make the smallest change that does what was asked. Keep existing behaviour and output unchanged.
 - Change files only with apply_diff, sending a unified diff with '--- a/<path>' and '+++ b/<path>' headers
   and @@ hunks with 3 unchanged context lines copied exactly from the file.
   Line numbers shown by read_file and read_lines are not part of the file.
   To create a new file, send a diff from '--- /dev/null' to '+++ b/<path>'.
-- After every successful patch the full test suite runs automatically. You can also run it with run_tests.
+  Read a file before changing it.
+- After every successful patch the full test suite runs automatically and its result is in the reply;
+  do not call run_tests again unless you need to.
 - The tests under tests/ cannot be changed. If tests fail, read the failure and fix the program, not the tests.
 - If a tool returns an error, fix the problem and try again.
-- When the change is done and the tests pass, reply with a one or two sentence summary and no tool call."""
+- As soon as the change is done and the tests pass, reply with a one or two sentence summary and no tool call."""
 
 
 @dataclass
@@ -43,8 +47,12 @@ FIRST_CALL_TOOL = {"type": "function", "function": {"name": "search_text"}}
 
 
 @tracing.task(name="model_call")
-def call_model(model: str, messages: list[dict], tool_choice: dict | None = None) -> openrouter.ChatResult:
-    return openrouter.chat(model, messages, tools=tools.TOOL_SCHEMAS, tool_choice=tool_choice)
+def call_model(
+    model: str, messages: list[dict], tool_choice: dict | None = None, reasoning_effort: str | None = None
+) -> openrouter.ChatResult:
+    return openrouter.chat(
+        model, messages, tools=tools.TOOL_SCHEMAS, tool_choice=tool_choice, reasoning_effort=reasoning_effort
+    )
 
 
 def run_tool_traced(ctx: tools.ToolContext, name: str, arguments: str) -> str:
@@ -90,6 +98,7 @@ def run_request(
     max_calls: int,
     log: Callable[[str], None],
     max_cost: float | None = None,
+    reasoning_effort: str | None = None,
 ) -> RunResult:
     """Handle one user request with the tool loop, as one Respan workflow trace.
 
@@ -125,7 +134,7 @@ def run_request(
             calls += 1
             log(f"model call {calls}/{max_calls}")
             try:
-                reply = call_model(model, messages, FIRST_CALL_TOOL if calls == 1 else None)
+                reply = call_model(model, messages, FIRST_CALL_TOOL if calls == 1 else None, reasoning_effort)
             except openrouter.OpenRouterError as exc:
                 return finish(f"model call failed ({exc})")
             tokens.append(reply.output_tokens)
