@@ -1,0 +1,35 @@
+[
+  {
+    "id": 1,
+    "kind": "exact",
+    "question": "Where is count_words_appearing_once defined?",
+    "answers": ["stats.py::count_words_appearing_once"],
+    "grep": "def count_words_appearing_once",
+    "embedding": "definition of the function count_words_appearing_once"
+  },
+  {
+    "id": 2,
+    "kind": "exact",
+    "question": "Where is build_report called?",
+    "answers": ["wordstats.py::main"],
+    "grep": "build_report\\(",
+    "embedding": "code that calls build_report and prints the report lines"
+  },
+  {
+    "id": 3,
+    "kind": "plain",
+    "question": "Where are filler words left out of the counts?",
+    "answers": ["stats.py::remove_filler_words"],
+    "grep": "filler",
+    "grep_ignore_case": true,
+    "embedding": "remove filler words from the word list before counting"
+  },
+  {
+    "id": 4,
+    "kind": "plain",
+    "question": "Where is the input file opened and read?",
+    "answers": ["textio.py::read_text"],
+    "grep": "open\\(",
+    "embedding": "open the input file and read its text"
+  }
+]

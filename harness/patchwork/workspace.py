@@ -9,6 +9,7 @@ EXCLUDED_DIRS = {
     ".git",  # Git data
     ".venv", "venv", "env", "site-packages", "node_modules",  # dependencies
     "__pycache__", ".pytest_cache", ".mypy_cache", "build", "dist",  # generated files
+    ".patchwork",  # generated: patchwork's own code index cache
 }
 EXCLUDED_DIR_PATTERNS = ["*.egg-info"]  # generated files
 EXCLUDED_FILE_PATTERNS = [

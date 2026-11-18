@@ -1,12 +1,11 @@
 """The tools the model can call: their definitions, request checks and execution."""
 
 import json
-import subprocess
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from patchwork import patches, sandbox, workspace
+from patchwork import codeindex, patches, sandbox, textsearch, workspace
 
 MAX_READ_FILE_LINES = 30  # read_file only returns whole files up to this size
 MAX_READ_LINES = 40  # read_lines returns at most this many lines per call
@@ -114,6 +113,25 @@ TOOL_SCHEMAS = [
                     "ignore_case": {"type": "boolean", "description": "Match regardless of case."},
                 },
                 "required": ["pattern"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "search_code",
+            "description": (
+                "Find program code by meaning (local embedding search over functions and top-level blocks). "
+                "Use it when you do not know the exact names to search for. Returns path:start-end, the name "
+                "and a similarity score per result; read the lines with read_lines."
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "query": {"type": "string", "description": "What the code does, in plain words."},
+                    "top_k": {"type": "integer", "description": "How many results (1-10, default 5)."},
+                },
+                "required": ["query"],
             },
         },
     },
@@ -240,22 +258,14 @@ def search_text(ctx: ToolContext, args: dict) -> str:
         files = workspace.list_files(ctx.ws, scope)
     if not files:
         return "No files to search."
-    command = ["rg", "--no-config", "--line-number", "--no-heading", "--with-filename", "--color", "never",
-               "--sort", "path"]
-    if args.get("ignore_case"):
-        command.append("--ignore-case")
-    command += ["-e", args["pattern"], "--", *files]
     try:
-        result = subprocess.run(command, cwd=ctx.ws, capture_output=True, text=True, timeout=30)
-    except FileNotFoundError:
-        raise ToolError("ripgrep (rg) is not installed on this computer.")
-    if result.returncode == 1:
+        found = textsearch.ripgrep(ctx.ws, args["pattern"], files, bool(args.get("ignore_case")))
+    except textsearch.TextSearchError as exc:
+        raise ToolError(str(exc)) from exc
+    if not found:
         return f"No matches for {args['pattern']!r}."
-    if result.returncode != 0:
-        raise ToolError(f"Search failed: {result.stderr.strip()}")
     hits = []
-    for line in result.stdout.splitlines():
-        path, number, text = line.split(":", 2)
+    for path, number, text in found:
         if len(text) > MAX_LINE_LENGTH:
             text = text[:MAX_LINE_LENGTH] + "..."
         hits.append(f"{path}:{number}:{text}")
@@ -263,6 +273,26 @@ def search_text(ctx: ToolContext, args: dict) -> str:
     if len(hits) > MAX_SEARCH_HITS:
         shown.append(f"... {len(hits) - MAX_SEARCH_HITS} more hits not shown; narrow the search.")
     return "\n".join(shown)
+
+
+def search_code(ctx: ToolContext, args: dict) -> str:
+    """Embedding search. The index is refreshed first, so results always match the current files."""
+    try:
+        top_k = min(10, max(1, int(args.get("top_k") or 5)))
+    except (TypeError, ValueError) as exc:
+        raise ToolError("Argument 'top_k' must be a whole number.") from exc
+    try:
+        index = codeindex.CodeIndex(ctx.ws)
+        report = index.refresh()
+        results = index.search(args["query"], top_k)
+    except (ImportError, OSError) as exc:
+        raise ToolError(f"Code search is unavailable: {exc}") from exc
+    if not results:
+        return "No indexed code."
+    lines = [f"{chunk.location()}  {chunk.name} ({chunk.kind})  score {score:.3f}" for chunk, score in results]
+    if report.summary() != "index up to date":
+        lines.append(f"({report.summary()})")
+    return "\n".join(lines)
 
 
 def _is_test_file(rel: str) -> bool:
@@ -337,6 +367,7 @@ HANDLERS = {
     "list_files": (list_files, []),
     "read_lines": (read_lines, ["path"]),
     "search_text": (search_text, ["pattern"]),
+    "search_code": (search_code, ["query"]),
 }
 
 

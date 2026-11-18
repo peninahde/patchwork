@@ -1,5 +1,6 @@
 """patchwork command-line interface."""
 
+import json
 import re
 import shutil
 import tempfile
@@ -16,7 +17,7 @@ from rich.prompt import Confirm, Prompt
 from rich.syntax import Syntax
 from rich.table import Table
 
-from patchwork import agent, openrouter, patches, sandbox, tools, tracing, workspace
+from patchwork import agent, codeindex, openrouter, patches, sandbox, textsearch, tools, tracing, workspace
 
 console = Console()
 app = typer.Typer(
@@ -389,4 +390,121 @@ def compare(
                 outcome.providers or "unavailable",
             )
 
+    console.print(table)
+
+
+def _workspace_or_exit(workspace_dir: Path) -> Path:
+    ws = workspace_dir.resolve()
+    if not ws.is_dir():
+        console.print(f"[red]Workspace folder not found: {ws}[/red]")
+        raise typer.Exit(1)
+    return ws
+
+
+def _load_index(ws: Path) -> codeindex.CodeIndex:
+    """Load the model and bring the index up to date, printing how long each part took."""
+    embedder = codeindex.get_embedder()
+    with console.status("Loading the embedding model..."):
+        embedder.query("warm up")  # loads the model once, outside any timing
+    console.print(f"model: {codeindex.MODEL_NAME} @ {codeindex.MODEL_REVISION[:7]} (loaded in {embedder.load_seconds:.1f}s)")
+    index = codeindex.CodeIndex(ws, embedder)
+    with console.status("Updating the code index..."):
+        report = index.refresh()
+    files = len({c.path for c in index.chunks})
+    console.print(f"{report.summary()}  [{len(index.chunks)} chunks from {files} files]")
+    return index
+
+
+@app.command()
+def find(
+    query: str = typer.Argument(..., help="What the code does, in plain words."),
+    workspace_dir: Path = typer.Option(Path("."), "--workspace", "-w", help="Workspace folder to search."),
+    top_k: int = typer.Option(5, "--top", "-k", help="How many results."),
+) -> None:
+    """Search the workspace code by meaning, the same search the model's search_code tool uses."""
+    ws = _workspace_or_exit(workspace_dir)
+    index = _load_index(ws)
+    start = time.perf_counter()
+    results = index.search(query, top_k)
+    elapsed = (time.perf_counter() - start) * 1000
+    console.print(f"\nquery: '{query}'  (lookup {elapsed:.1f} ms)", highlight=False)
+    for chunk, score in results:
+        console.print(f"  {chunk.location():24s} {chunk.name:32s} score {score:.3f}")
+
+
+def _first_distinct(ids: list[str], n: int = 3) -> list[str]:
+    distinct: list[str] = []
+    for item in ids:
+        if item not in distinct:
+            distinct.append(item)
+        if len(distinct) == n:
+            break
+    return distinct
+
+
+@app.command("lookup-eval")
+def lookup_eval(
+    questions_file: Path = typer.Option(
+        Path("../inputs/lookup_questions.json"), "--questions", "-q", help="The marked lookup questions."
+    ),
+    workspace_dir: Path = typer.Option(Path("."), "--workspace", "-w", help="Workspace folder to search."),
+) -> None:
+    """Compare grep and embedding search on marked questions: top 3 distinct blocks, hits and lookup time."""
+    ws = _workspace_or_exit(workspace_dir)
+    try:
+        questions = json.loads(questions_file.read_text())
+    except (OSError, json.JSONDecodeError) as exc:
+        console.print(f"[red]Cannot read {questions_file}: {exc}[/red]")
+        raise typer.Exit(1)
+
+    index = _load_index(ws)
+    known = {c.id for c in index.chunks}
+    for q in questions:
+        for answer in q["answers"]:
+            if answer not in known:
+                console.print(f"[yellow]Question {q['id']}: marked answer {answer} is not in the index.[/yellow]")
+    files = codeindex.source_files(ws)
+    totals = {"grep": [0, 0.0], "embeddings": [0, 0.0]}
+
+    for q in questions:
+        answers = set(q["answers"])
+        console.print(f"\n[bold]Q{q['id']} ({q['kind']}): {q['question']}[/bold]")
+        console.print(f"  marked answer: {', '.join(sorted(answers))}")
+
+        start = time.perf_counter()
+        try:
+            hits = textsearch.ripgrep(ws, q["grep"], files, q.get("grep_ignore_case", False))
+        except textsearch.TextSearchError as exc:
+            console.print(f"[red]  grep failed: {exc}[/red]")
+            hits = []
+        grep_ms = (time.perf_counter() - start) * 1000
+        grep_blocks = [c.id for path, line, _ in hits if (c := codeindex.chunk_at(index.chunks, path, line))]
+        grep_top = _first_distinct(grep_blocks)
+
+        start = time.perf_counter()
+        embed_results = index.search(q["embedding"], 3)
+        embed_ms = (time.perf_counter() - start) * 1000
+        embed_top = [c.id for c, _ in embed_results]
+
+        for method, query_text, top, ms in (
+            ("grep", f"'{q['grep']}'" + (" (ignore case)" if q.get("grep_ignore_case") else ""), grep_top, grep_ms),
+            ("embeddings", f"'{q['embedding']}'", embed_top, embed_ms),
+        ):
+            hit = bool(answers & set(top))
+            totals[method][0] += hit
+            totals[method][1] += ms
+            mark = "[green]HIT[/green]" if hit else "[red]MISS[/red]"
+            console.print(f"  {method:10s} query: {query_text}  ({ms:.1f} ms)  {mark}", highlight=False)
+            if not top:
+                console.print("             (no results)")
+            for rank, block in enumerate(top, 1):
+                tick = "  <- marked answer" if block in answers else ""
+                console.print(f"             {rank}. {block}{tick}")
+
+    table = Table(title=f"lookup results over {len(questions)} questions (lookup time measured after indexing)")
+    for column in ("method", "hits", "avg lookup (ms)", "total lookup (ms)"):
+        table.add_column(column)
+    for method, (hits, ms) in totals.items():
+        table.add_row(method, f"{hits} / {len(questions)}", f"{ms / len(questions):.1f}", f"{ms:.1f}")
+    console.print()
     console.print(table)

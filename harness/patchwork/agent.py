@@ -9,7 +9,8 @@ from patchwork import openrouter, sandbox, tools, tracing
 SYSTEM_PROMPT = """You are the coding agent inside patchwork. You change Python code in the user's workspace using tools.
 - Find the code yourself: start by searching for the key terms in the request (option names, output
   labels, function names) with search_text, use list_files to see the project, and read the lines the
-  hits point to with read_lines. read_file only works for small files.
+  hits point to with read_lines. read_file only works for small files. When you do not know the
+  exact names, use search_code to find code by meaning.
   Read a file (read_lines or read_file) before changing it.
 - Change files only with apply_diff, sending a unified diff with '--- a/<path>' and '+++ b/<path>' headers
   and @@ hunks with 3 unchanged context lines copied exactly from the file.
@@ -58,6 +59,8 @@ def describe_call(name: str, arguments: str) -> str:
             raise ValueError
     except ValueError:
         return f"{name}(?)"
+    if name == "search_code":
+        return f"search_code({args.get('query', '')!r})"
     if name == "search_text":
         where = f" in {args['path']}" if args.get("path") else ""
         return f"search_text({args.get('pattern', '')!r}{where})"
