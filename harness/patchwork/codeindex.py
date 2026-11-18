@@ -3,6 +3,7 @@
 import ast
 import hashlib
 import json
+import logging
 import os
 import time
 from dataclasses import asdict, dataclass, field
@@ -115,6 +116,22 @@ def chunk_at(chunks: list[Chunk], path: str, line: int) -> Chunk | None:
 # ---------------------------------------------------------------- embedding model
 
 
+def _quiet_model_libraries() -> None:
+    """Hide loading bars and library notices; real errors still show."""
+    for name, value in (("TOKENIZERS_PARALLELISM", "false"), ("HF_HUB_DISABLE_PROGRESS_BARS", "1"),
+                        ("HF_HUB_VERBOSITY", "error"), ("TRANSFORMERS_VERBOSITY", "error")):
+        os.environ.setdefault(name, value)
+    # PyTorch logs "NOTE: Redirects are currently not supported in MacOs." when it is imported.
+    logging.getLogger("torch.distributed.elastic.multiprocessing.redirects").addFilter(lambda record: False)
+    try:
+        from transformers.utils import logging as transformers_logging
+
+        transformers_logging.set_verbosity_error()
+        transformers_logging.disable_progress_bar()
+    except ImportError:
+        pass
+
+
 class Embedder:
     """Loads EmbeddingGemma 2 (text part only) the first time it is needed."""
 
@@ -124,7 +141,7 @@ class Embedder:
 
     def _load(self):
         if self._model is None:
-            os.environ.setdefault("TOKENIZERS_PARALLELISM", "false")
+            _quiet_model_libraries()
             from sentence_transformers import SentenceTransformer  # slow import, so only when needed
 
             start = time.perf_counter()

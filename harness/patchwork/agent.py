@@ -1,8 +1,9 @@
 """The tool loop: call the model, run the tools it asks for, repeat until it stops."""
 
 import json
+import time
 from collections.abc import Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 
 from patchwork import openrouter, sandbox, tools, tracing
 
@@ -29,6 +30,11 @@ class RunResult:
     stop_reason: str
     final_text: str
     tests: sandbox.SuiteResult | None = None  # the last test run in this request
+    output_tokens: int | None = None  # None when a call did not report usage
+    reasoning_tokens: int | None = None
+    cost: float | None = None
+    providers: list[str] = field(default_factory=list)
+    elapsed: float = 0.0
 
 
 # The first model call of every request must be a search, so each run starts by
@@ -71,6 +77,11 @@ def describe_call(name: str, arguments: str) -> str:
     return f"{name}({args.get('path', '')})"
 
 
+def _total(values: list) -> int | float | None:
+    """Sum of reported numbers; None if any call did not report one."""
+    return None if not values or None in values else sum(values)
+
+
 def run_request(
     model: str,
     messages: list[dict],
@@ -78,28 +89,54 @@ def run_request(
     ctx: tools.ToolContext,
     max_calls: int,
     log: Callable[[str], None],
+    max_cost: float | None = None,
 ) -> RunResult:
-    """Handle one user request with the tool loop, as one Respan workflow trace."""
+    """Handle one user request with the tool loop, as one Respan workflow trace.
+
+    Stops when the model finishes, at the call limit, when a model call fails, or (with max_cost)
+    once the request has cost at least max_cost, before making another model call.
+    """
 
     @tracing.workflow(name="patchwork_request")
     def run(request: str) -> RunResult:
         messages.append({"role": "user", "content": request})
         ctx.tests_hash = sandbox.tests_fingerprint(ctx.ws)
         ctx.last_test = None
+        ctx.begin_checkpoint()
+        started = time.perf_counter()
+        tokens: list[int | None] = []
+        reasoning: list[int | None] = []
+        costs: list[float | None] = []
+        providers: list[str] = []
         calls = 0
+
+        def finish(reason: str, text: str = "") -> RunResult:
+            return RunResult(
+                calls, max_calls, reason, text, ctx.last_test, _total(tokens), _total(reasoning), _total(costs),
+                list(dict.fromkeys(providers)), time.perf_counter() - started,
+            )
+
         while True:
             if calls >= max_calls:
-                return RunResult(calls, max_calls, "call limit reached", "", ctx.last_test)
+                return finish("call limit reached")
+            spent = _total(costs)
+            if max_cost is not None and spent is not None and spent >= max_cost:
+                return finish(f"budget reached (${spent:.4f} of ${max_cost:.4f})")
             calls += 1
             log(f"model call {calls}/{max_calls}")
             try:
                 reply = call_model(model, messages, FIRST_CALL_TOOL if calls == 1 else None)
             except openrouter.OpenRouterError as exc:
-                return RunResult(calls, max_calls, f"model call failed ({exc})", "", ctx.last_test)
+                return finish(f"model call failed ({exc})")
+            tokens.append(reply.output_tokens)
+            reasoning.append(reply.reasoning_tokens)
+            costs.append(reply.cost)
+            if reply.provider:
+                providers.append(reply.provider)
             messages.append(reply.message)
 
             if not reply.tool_calls:
-                return RunResult(calls, max_calls, "model finished", reply.text, ctx.last_test)
+                return finish("model finished", reply.text)
 
             for call in reply.tool_calls:
                 name = call.get("function", {}).get("name", "")

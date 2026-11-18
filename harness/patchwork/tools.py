@@ -151,6 +151,34 @@ class ToolContext:
     on_test: Callable[[sandbox.SuiteResult], None] | None = None  # prints each test run
     tests_hash: str | None = None  # fingerprint of tests/ at the start of the request
     last_test: sandbox.SuiteResult | None = None
+    # One checkpoint per request: {file: content before the request changed it, or None if it was created}.
+    checkpoints: list[dict[str, str | None]] = field(default_factory=list)
+
+    def begin_checkpoint(self) -> None:
+        self.checkpoints.append({})
+
+    def record_original(self, rel: str, content: str | None) -> None:
+        """Remember a file's content the first time this request changes it."""
+        if not self.checkpoints:
+            self.begin_checkpoint()
+        self.checkpoints[-1].setdefault(rel, content)
+
+
+def undo_last_request(ctx: ToolContext) -> dict[str, str | None] | None:
+    """Put back every file the most recent changing request touched. Returns that checkpoint, or None."""
+    while ctx.checkpoints and not ctx.checkpoints[-1]:
+        ctx.checkpoints.pop()  # requests that changed nothing
+    if not ctx.checkpoints:
+        return None
+    checkpoint = ctx.checkpoints.pop()
+    for rel, original in checkpoint.items():
+        path = workspace.resolve_path(ctx.ws, rel)
+        if original is None:
+            path.unlink(missing_ok=True)  # the request created this file
+        else:
+            path.write_text(original)
+        ctx.read_hashes.pop(rel, None)  # the model must read it again before patching
+    return checkpoint
 
 
 class ToolError(Exception):
@@ -322,6 +350,7 @@ def _create_file(ctx: ToolContext, rel: str, diff: str) -> str:
         raise ToolError(f"File not created: {exc}") from exc
     if ctx.approve is not None and not ctx.approve(rel, diff):
         raise ToolError(f"The user rejected the patch. {rel} not created.")
+    ctx.record_original(rel, None)
     try:
         content = patches.create_file(ctx.ws, rel, diff)
     except patches.PatchError as exc:
@@ -351,6 +380,7 @@ def apply_diff(ctx: ToolContext, args: dict) -> str:
     if ctx.approve is not None and not ctx.approve(rel, diff):
         raise ToolError(f"The user rejected the patch. {rel} unchanged.")
 
+    ctx.record_original(rel, workspace.read_file(ctx.ws, rel))
     try:
         new_content = patches.apply_patch(ctx.ws, rel, diff, expected_hash)
     except patches.PatchError as exc:

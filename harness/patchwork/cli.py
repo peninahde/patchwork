@@ -1,8 +1,12 @@
 """patchwork command-line interface."""
 
+import difflib
+import io
 import json
 import re
 import shutil
+import subprocess
+import tarfile
 import tempfile
 import time
 from collections.abc import Callable
@@ -17,7 +21,7 @@ from rich.prompt import Confirm, Prompt
 from rich.syntax import Syntax
 from rich.table import Table
 
-from patchwork import agent, codeindex, openrouter, patches, sandbox, textsearch, tools, tracing, workspace
+from patchwork import agent, codeindex, models, openrouter, patches, sandbox, textsearch, tools, tracing, workspace
 
 console = Console()
 app = typer.Typer(
@@ -188,7 +192,7 @@ def ask_to_apply(patch: str) -> bool:
 
 def print_test_run(result: sandbox.SuiteResult) -> None:
     """Print the command, the counts and every failing test with its message."""
-    console.print(f"  tests: {result.command}  (timeout {result.timeout}s, docker sandbox, no network)")
+    console.print(f"  tests: {result.command}  (timeout {result.timeout}s, hardened docker sandbox)")
     if result.status == "unverified":
         console.print(f"         [yellow]UNVERIFIED: {result.reason}[/yellow]")
         return
@@ -232,6 +236,77 @@ def apply_patch_file(ws: Path, patch_path: str) -> None:
     console.print(f"[green]Patched {target}[/green]\n")
 
 
+def choose_model(model: str | None) -> str:
+    """Ask until the model exists on OpenRouter and supports tool calling, explaining any rejection."""
+    while True:
+        if not model:
+            model = Prompt.ask("Model (OpenRouter ID)").strip()
+            continue
+        ok, detail = models.check_model(model)
+        if ok is None:
+            console.print(f"[yellow]{detail}[/yellow]")
+            return model
+        if ok:
+            console.print(f"model check: {model}: {detail}")
+            return model
+        console.print(f"[red]Cannot use this model: {detail}[/red]")
+        model = Prompt.ask("Choose another model (OpenRouter ID)").strip()
+
+
+def money(value: float | None) -> str:
+    return "cost unavailable" if value is None else f"${value:.4f}"
+
+
+def usage_line(result: agent.RunResult, session_cost: float | None) -> str:
+    """The cost meter: this request's tokens and cost, and the running session total."""
+    if result.output_tokens is None:
+        tokens = "output tokens unavailable"
+    else:
+        tokens = f"{result.output_tokens:,} output tokens"
+        if result.reasoning_tokens is not None:
+            tokens += f" ({result.reasoning_tokens:,} reasoning)"
+    return (f"Usage: {tokens} · {money(result.cost)} this request · {money(session_cost)} this session "
+            f"· {result.elapsed:.1f}s")
+
+
+def show_session_changes(ws: Path, baseline: dict[str, str]) -> None:
+    """'/changes': one diff of everything changed in the workspace since the session started."""
+    current = workspace.snapshot(ws)
+    diff = ""
+    for path in sorted(set(baseline) | set(current)):
+        before, after = baseline.get(path), current.get(path)
+        if before == after:
+            continue
+        diff += "".join(difflib.unified_diff(
+            (before or "").splitlines(True), (after or "").splitlines(True),
+            "/dev/null" if before is None else f"a/{path}", "/dev/null" if after is None else f"b/{path}",
+        ))
+    if diff:
+        show_patch(diff)
+    else:
+        console.print("No changes since the session started.")
+    console.print()
+
+
+def undo_last(tool_ctx: tools.ToolContext, agent_messages: list[dict]) -> None:
+    """'/undo': put back every file the last changing request touched, then rerun the tests."""
+    checkpoint = tools.undo_last_request(tool_ctx)
+    if checkpoint is None:
+        console.print("Nothing to undo.\n")
+        return
+    for path, original in checkpoint.items():
+        console.print(f"  {'deleted (it was created)' if original is None else 'restored'}: {path}")
+    agent_messages.append({
+        "role": "user",
+        "content": (f"Note: I undid all file changes from your previous request ({', '.join(checkpoint)}). "
+                    "Those files are back to how they were before it; read them again before changing them."),
+    })
+    tool_ctx.tests_hash = sandbox.tests_fingerprint(tool_ctx.ws)
+    result = tools.run_suite(tool_ctx)
+    color = {"passed": "green", "failed": "red"}.get(result.status, "yellow")
+    console.print(f"[bold {color}]Tests after undo: {result.summary()}[/bold {color}]\n")
+
+
 @app.callback(invoke_without_command=True)
 def main(
     ctx: typer.Context,
@@ -244,17 +319,21 @@ def main(
     auto: bool = typer.Option(False, "--auto", help="Apply patches without asking for approval."),
     max_calls: int = typer.Option(10, "--max-calls", help="Maximum model calls per request."),
     test_timeout: int = typer.Option(30, "--test-timeout", help="Seconds before a test run is stopped."),
+    budget: float = typer.Option(
+        None, "--budget", help="Stop a request once it has cost this many USD (checked before each model call)."
+    ),
 ) -> None:
     """Start patchwork in a workspace folder and type what you want to build or change.
 
-    Inside the session, '/apply <patch file>' runs a patch file through the same checks.
+    Inside the session: '/undo' reverts the last request's changes, '/changes' shows everything
+    changed this session, '/model <id>' switches model, '/apply <patch file>' applies a patch file.
     """
     load_dotenv(find_dotenv(usecwd=True))
     if ctx.invoked_subcommand is not None:
         return
 
-    if max_calls < 1 or test_timeout < 1:
-        console.print("[red]--max-calls and --test-timeout must be at least 1.[/red]")
+    if max_calls < 1 or test_timeout < 1 or (budget is not None and budget <= 0):
+        console.print("[red]--max-calls and --test-timeout must be at least 1, and --budget above 0.[/red]")
         raise typer.Exit(1)
 
     ws = workspace_dir.resolve()
@@ -262,28 +341,29 @@ def main(
         console.print(f"[red]Workspace folder not found: {ws}[/red]")
         raise typer.Exit(1)
 
-    if not model:
-        model = Prompt.ask("Model (OpenRouter ID)")
-
+    model = choose_model(model)
     tracing_status = tracing.start()
     console.print(
         Panel(
             f"[bold]patchwork[/bold]\nmodel: {model}\nworkspace: {ws}\n"
             f"patches: {'automatic' if auto else 'approve each'}\n"
             f"model call limit: {max_calls} per request\n"
+            f"budget: {'none' if budget is None else f'${budget:.4f} per request'}\n"
             f"tests: {sandbox.COMMAND_TEXT}\n"
-            f"test timeout: {test_timeout}s (docker sandbox, no network)\ntracing: {tracing_status}",
+            f"test timeout: {test_timeout}s\nsandbox: {sandbox.SANDBOX_TEXT}\ntracing: {tracing_status}",
             title="patchwork",
             expand=False,
         )
     )
-    console.print("Type a request, '/apply <patch file>', or 'exit' to quit.\n")
+    console.print("Type a request, or /undo, /changes, /model <id>, /apply <patch file>, exit.\n")
 
     tool_ctx = tools.ToolContext(
         ws=ws, approve=None if auto else approve_patch, test_timeout=test_timeout, on_test=print_test_run
     )
     agent_messages = [{"role": "system", "content": agent.SYSTEM_PROMPT}]
     has_program = workspace.has_python_files(ws)
+    baseline = workspace.snapshot(ws)
+    session_costs: list[float | None] = []
 
     while True:
         request = Prompt.ask("[bold cyan]request[/bold cyan]").strip()
@@ -293,6 +373,16 @@ def main(
             continue
         if request.startswith("/apply "):
             apply_patch_file(ws, request.removeprefix("/apply ").strip())
+            continue
+        if request == "/undo":
+            undo_last(tool_ctx, agent_messages)
+            continue
+        if request == "/changes":
+            show_session_changes(ws, baseline)
+            continue
+        if request.startswith("/model"):
+            model = choose_model(request.removeprefix("/model").strip() or None)
+            console.print(f"Now using {model}.\n")
             continue
 
         if not has_program:
@@ -306,10 +396,13 @@ def main(
             console.print(f"[green]{outcome.reason} {written}[/green]\n")
             continue
 
-        result = agent.run_request(model, agent_messages, request, tool_ctx, max_calls, console.print)
+        result = agent.run_request(model, agent_messages, request, tool_ctx, max_calls, console.print, budget)
+        session_costs.append(result.cost)
+        session_cost = None if None in session_costs else sum(session_costs)
         if result.final_text:
             console.print(f"\n[bold]model:[/bold] {result.final_text}")
         console.print(f"[bold]Model calls: {result.calls} / {result.limit} (stopped: {result.stop_reason})[/bold]")
+        console.print(usage_line(result, session_cost), highlight=False)
         if result.tests is None:
             console.print("[bold]Tests: not run (no edit made)[/bold]\n")
         else:
@@ -327,8 +420,9 @@ def run_change_test(test: Path, ws: Path, file_name: str) -> tuple[str, str]:
     """Run the change's test script on one result, inside the sandbox. Returns (PASS/FAIL, detail)."""
     shutil.copy(test, ws / test.name)
     try:
-        sandbox.ensure_image()
-        code, output, timed_out = sandbox.run_command(ws, ["python", test.name, file_name], timeout=30)
+        code, output, timed_out = sandbox.run_command(
+            ws, ["python", test.name, file_name], timeout=30, purpose="change-test"
+        )
     except sandbox.SandboxError as exc:
         return "UNVERIFIED", str(exc)
     if timed_out:
@@ -508,3 +602,123 @@ def lookup_eval(
         table.add_row(method, f"{hits} / {len(questions)}", f"{ms / len(questions):.1f}", f"{ms:.1f}")
     console.print()
     console.print(table)
+
+
+@app.command("sandbox-check")
+def sandbox_check() -> None:
+    """Try to escape the test sandbox (network, files, root, keys, processes, memory) and show what was blocked."""
+    console.print(f"image: {sandbox.IMAGE_TAG} @ {sandbox.IMAGE_DIGEST}")
+    console.print(f"pytest: {sandbox.pytest_version()} (mounted read-only from {sandbox.deps_dir()})")
+    console.print("docker run " + " ".join(sandbox.HARDENING), highlight=False)
+    with console.status("Running escape attempts inside the sandbox..."):
+        try:
+            results = sandbox.escape_check()
+        except sandbox.SandboxError as exc:
+            console.print(f"[red]Sandbox check could not run: {exc}[/red]")
+            raise typer.Exit(1)
+
+    table = Table(title="escape attempts")
+    for column in ("attempt", "result", "detail"):
+        table.add_column(column)
+    for item in results:
+        verdict = "[green]BLOCKED[/green]" if item["blocked"] else "[red]ALLOWED[/red]"
+        table.add_row(item["check"], verdict, item["detail"])
+    console.print(table)
+    blocked = sum(item["blocked"] for item in results)
+    console.print(f"{blocked} of {len(results)} attempts blocked")
+    if blocked < len(results):
+        raise typer.Exit(1)
+
+
+def _slug(model: str) -> str:
+    return model.replace("/", "__").replace(":", "_")
+
+
+def _checkout_workspace(base: str, destination: Path) -> Path:
+    """Unpack workspace/ exactly as it was at `base` (a Git tag or commit). Run from the repo root."""
+    archive = subprocess.run(["git", "archive", "--format=tar", base, "workspace"], capture_output=True)
+    if archive.returncode != 0:
+        console.print(f"[red]Cannot read '{base}' from Git: {archive.stderr.decode().strip()}[/red]")
+        raise typer.Exit(1)
+    with tarfile.open(fileobj=io.BytesIO(archive.stdout)) as tar:
+        try:
+            tar.extractall(destination, filter="data")  # refuses unsafe paths in the archive
+        except TypeError:  # Python versions without extraction filters
+            tar.extractall(destination)
+    return destination / "workspace"
+
+
+def _suite_cell(result: sandbox.SuiteResult) -> str:
+    if result.status == "unverified":
+        return f"UNVERIFIED ({result.reason})"
+    total = result.passed + result.failed
+    cell = f"{result.status.upper()} {result.passed}/{total}"
+    if result.failures:
+        cell += f": {result.failures[0][1][:70]}"
+    return cell
+
+
+@app.command("model-compare")
+def model_compare(
+    model_ids: list[str] = typer.Option(None, "--model", "-m", help="Two models: -m first -m second."),
+    base: str = typer.Option("compare-base", "--base", help="Git tag or commit of the clean starting workspace."),
+    request_file: Path = typer.Option(Path("inputs/feature_request.txt"), "--request", help="The developer's request."),
+    acceptance_dir: Path = typer.Option(Path("acceptance"), "--acceptance", help="Acceptance tests (kept outside)."),
+    max_calls: int = typer.Option(20, "--max-calls", help="Model call limit, the same for both models."),
+    test_timeout: int = typer.Option(30, "--test-timeout", help="Seconds before a test run is stopped."),
+) -> None:
+    """Run the same request with two models from clean copies, then check both with the acceptance test.
+
+    Run from the repository root. Patches are applied automatically so both runs are identical.
+    """
+    if not request_file.is_file() or not acceptance_dir.is_dir():
+        console.print(f"[red]Need {request_file} and the {acceptance_dir}/ folder (run from the repo root).[/red]")
+        raise typer.Exit(1)
+    request = request_file.read_text().strip()
+
+    chosen = [choose_model(m) for m in (model_ids or [])[:2]]
+    while len(chosen) < 2:
+        chosen.append(choose_model(None))
+    if chosen[0].split("/")[0] == chosen[1].split("/")[0]:
+        console.print("[yellow]Both models are from the same provider family; two different providers give a fairer comparison.[/yellow]")
+
+    tracing.start()
+    run_root = Path("runs") / time.strftime("%Y-%m-%d_%H%M%S")
+    runs: list[tuple[str, agent.RunResult, Path]] = []
+    for model in chosen:
+        console.rule(f"{model}  (from {base}, limit {max_calls} calls)")
+        with tempfile.TemporaryDirectory() as tmp:
+            ws = _checkout_workspace(base, Path(tmp))
+            ctx = tools.ToolContext(ws=ws, approve=None, test_timeout=test_timeout, on_test=print_test_run)
+            messages = [{"role": "system", "content": agent.SYSTEM_PROMPT}]
+            result = agent.run_request(model, messages, request, ctx, max_calls, console.print)
+            saved = run_root / _slug(model)
+            shutil.copytree(ws, saved, ignore=sandbox._skip_excluded(ws))
+        console.print(f"[bold]{model}: stopped: {result.stop_reason} after {result.calls} calls; saved to {saved}[/bold]")
+        runs.append((model, result, saved))
+
+    console.rule("checking both saved versions in the sandbox")
+    rows = []
+    for model, result, saved in runs:
+        visible = sandbox.run_test_suite(saved, test_timeout)
+        accepted = sandbox.run_acceptance(saved, acceptance_dir, test_timeout)
+        tokens = "unavailable" if result.output_tokens is None else f"{result.output_tokens:,}"
+        if result.reasoning_tokens is not None:
+            tokens += f" ({result.reasoning_tokens:,} reasoning)"
+        rows.append([model, result.stop_reason, f"{result.calls}/{result.limit}", _suite_cell(visible),
+                     _suite_cell(accepted), f"{result.elapsed:.0f}s", tokens, money(result.cost)])
+
+    headers = ["model", "stopped", "calls", "visible tests", "acceptance", "time", "output tokens", "cost"]
+    table = Table(title=f"model comparison: same request, same tools, {max_calls}-call limit, from {base}")
+    for header in headers:
+        table.add_column(header)
+    for row in rows:
+        table.add_row(*row)
+    console.print(table)
+
+    report = [f"# Model comparison ({run_root.name})", "", f"- base: `{base}`", f"- call limit: {max_calls}",
+              f"- acceptance tests: `{acceptance_dir}/` (kept outside the workspace during both runs)",
+              f"- request: {request}", "", "| " + " | ".join(headers) + " |", "|" + "---|" * len(headers)]
+    report += ["| " + " | ".join(cell.replace("|", "/") for cell in row) + " |" for row in rows]
+    (run_root / "results.md").write_text("\n".join(report) + "\n")
+    console.print(f"Saved versions and results.md in {run_root}/")

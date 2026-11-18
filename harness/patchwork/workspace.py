@@ -69,3 +69,14 @@ def write_file(workspace: Path, relative: str, content: str) -> Path:
     target.parent.mkdir(parents=True, exist_ok=True)
     target.write_text(content)
     return target
+
+
+def snapshot(workspace: Path) -> dict[str, str]:
+    """The text of every non-excluded file, used to show what a session changed."""
+    files = {}
+    for relative in list_files(workspace):
+        try:
+            files[relative] = read_file(workspace, relative)
+        except UnicodeDecodeError:
+            continue
+    return files
