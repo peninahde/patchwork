@@ -259,10 +259,11 @@ def money(value: float | None) -> str:
 
 def usage_line(result: agent.RunResult, session_cost: float | None) -> str:
     """The cost meter: this request's tokens and cost, and the running session total."""
+    tokens = "input tokens unavailable" if result.input_tokens is None else f"{result.input_tokens:,} input"
     if result.output_tokens is None:
-        tokens = "output tokens unavailable"
+        tokens += " · output tokens unavailable"
     else:
-        tokens = f"{result.output_tokens:,} output tokens"
+        tokens += f" · {result.output_tokens:,} output tokens"
         if result.reasoning_tokens is not None:
             tokens += f" ({result.reasoning_tokens:,} reasoning)"
     return (f"Usage: {tokens} · {money(result.cost)} this request · {money(session_cost)} this session "
@@ -712,13 +713,15 @@ def model_compare(
     for model, result, saved in runs:
         visible = sandbox.run_test_suite(saved, test_timeout)
         accepted = sandbox.run_acceptance(saved, acceptance_dir, test_timeout)
+        inputs = "unavailable" if result.input_tokens is None else f"{result.input_tokens:,}"
         tokens = "unavailable" if result.output_tokens is None else f"{result.output_tokens:,}"
         if result.reasoning_tokens is not None:
             tokens += f" ({result.reasoning_tokens:,} reasoning)"
         rows.append([model, result.stop_reason, f"{result.calls}/{result.limit}", _suite_cell(visible),
-                     _suite_cell(accepted), f"{result.elapsed:.0f}s", tokens, money(result.cost)])
+                     _suite_cell(accepted), f"{result.elapsed:.0f}s", inputs, tokens, money(result.cost)])
 
-    headers = ["model", "stopped", "calls", "visible tests", "acceptance", "time", "output tokens", "cost"]
+    headers = ["model", "stopped", "calls", "visible tests", "acceptance", "time", "input tokens",
+               "output tokens", "cost"]
     table = Table(title=f"model comparison: same request, same tools, {max_calls}-call limit, from {base}")
     for header in headers:
         table.add_column(header)

@@ -39,6 +39,7 @@ class RunResult:
     cost: float | None = None
     providers: list[str] = field(default_factory=list)
     elapsed: float = 0.0
+    input_tokens: int | None = None
 
 
 # The first model call of every request must be a search, so each run starts by
@@ -114,6 +115,7 @@ def run_request(
         ctx.begin_checkpoint()
         started = time.perf_counter()
         tokens: list[int | None] = []
+        inputs: list[int | None] = []
         reasoning: list[int | None] = []
         costs: list[float | None] = []
         providers: list[str] = []
@@ -122,7 +124,7 @@ def run_request(
         def finish(reason: str, text: str = "") -> RunResult:
             return RunResult(
                 calls, max_calls, reason, text, ctx.last_test, _total(tokens), _total(reasoning), _total(costs),
-                list(dict.fromkeys(providers)), time.perf_counter() - started,
+                list(dict.fromkeys(providers)), time.perf_counter() - started, _total(inputs),
             )
 
         while True:
@@ -138,6 +140,7 @@ def run_request(
             except openrouter.OpenRouterError as exc:
                 return finish(f"model call failed ({exc})")
             tokens.append(reply.output_tokens)
+            inputs.append(reply.input_tokens)
             reasoning.append(reply.reasoning_tokens)
             costs.append(reply.cost)
             if reply.provider:
