@@ -21,9 +21,9 @@ class ChatResult:
     cost: float | None
     reasoning_tokens: int | None = None
     provider: str | None = None
-    input_tokens: int | None = None  # the whole conversation is sent (and billed) again on every call
     tool_calls: list[dict] = field(default_factory=list)
     message: dict = field(default_factory=dict)
+    input_tokens: int | None = None  # the whole conversation is sent (and billed) again on every call
 
 
 def chat(

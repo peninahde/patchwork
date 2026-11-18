@@ -16,12 +16,13 @@ from pathlib import Path
 import typer
 from dotenv import find_dotenv, load_dotenv
 from rich.console import Console
+from rich.markup import escape
 from rich.panel import Panel
 from rich.prompt import Confirm, Prompt
 from rich.syntax import Syntax
 from rich.table import Table
 
-from patchwork import agent, codeindex, models, openrouter, patches, sandbox, textsearch, tools, tracing, workspace
+from patchwork import agent, banner, codeindex, models, openrouter, patches, sandbox, textsearch, tools, tracing, workspace
 
 console = Console()
 GETTING_STARTED = """[bold]Getting started[/bold] (from the repository root)
@@ -213,16 +214,34 @@ def ask_to_apply(patch: str) -> bool:
     return Confirm.ask("Apply this patch?")
 
 
+TOOL_COLORS = {"search": "cyan", "read": "blue", "list": "blue", "apply": "yellow", "run_tests": "green"}
+
+
+def render_step(line: str) -> None:
+    """Show the tool loop's progress: a divider per model call, a coloured line per tool, dim results."""
+    if line.startswith("model call "):
+        console.print()
+        console.rule(f"[dim]call {line.removeprefix('model call ')}[/dim]", style="dim")
+    elif line.startswith("  tool: "):
+        text = line.removeprefix("  tool: ")
+        color = next((c for prefix, c in TOOL_COLORS.items() if text.startswith(prefix)), "white")
+        console.print(f"  [{color}]→ {escape(text)}[/{color}]")
+    elif line.startswith("  result: "):
+        console.print(f"    [dim]↳ {escape(line.removeprefix('  result: '))}[/dim]")
+    else:
+        console.print(escape(line))
+
+
 def print_test_run(result: sandbox.SuiteResult) -> None:
     """Print the command, the counts and every failing test with its message."""
-    console.print(f"  tests: {result.command}  (timeout {result.timeout}s, hardened docker sandbox)")
+    console.print(f"    [dim]↳ tests: {escape(result.command)} · timeout {result.timeout}s · hardened docker sandbox[/dim]")
     if result.status == "unverified":
-        console.print(f"         [yellow]UNVERIFIED: {result.reason}[/yellow]")
+        console.print(f"      [yellow]UNVERIFIED: {escape(result.reason)}[/yellow]")
         return
     color = "green" if result.status == "passed" else "red"
-    console.print(f"         [{color}]{result.passed} passed, {result.failed} failed[/{color}]")
+    console.print(f"      [{color}]{result.passed} passed, {result.failed} failed[/{color}]")
     for name, message in result.failures:
-        console.print(f"         [red]FAILED {name}: {message}[/red]")
+        console.print(f"      [red]FAILED {escape(name)}: {escape(message)}[/red]")
 
 
 def approve_patch(path: str, patch: str) -> bool:
@@ -373,20 +392,18 @@ def main(
 
     model = choose_model(model)
     tracing_status = tracing.start()
-    console.print(
-        Panel(
-            f"[bold]patchwork[/bold]\nmodel: {model}\nworkspace: {ws}\n"
-            f"patches: {'automatic' if auto else 'approve each'}\n"
-            f"model call limit: {max_calls} per request\n"
-            f"budget: {'none' if budget is None else f'${budget:.4f} per request'}\n"
-            f"reasoning effort: {reasoning or 'model default'}\n"
-            f"tests: {sandbox.COMMAND_TEXT}\n"
-            f"test timeout: {test_timeout}s\nsandbox: {sandbox.SANDBOX_TEXT}\ntracing: {tracing_status}",
-            title="patchwork",
-            expand=False,
-        )
-    )
-    console.print("Type a request, or /undo, /changes, /model <id>, /apply <patch file>, exit.\n")
+    banner.print_banner(console, [
+        ("model", model),
+        ("workspace", str(ws)),
+        ("patches", "automatic" if auto else "approve each"),
+        ("call limit", f"{max_calls} per request"),
+        ("budget", "none" if budget is None else f"${budget:.4f} per request"),
+        ("reasoning", reasoning or "model default"),
+        ("tests", f"{sandbox.COMMAND_TEXT}  (timeout {test_timeout}s)"),
+        ("sandbox", sandbox.SANDBOX_TEXT),
+        ("tracing", tracing_status),
+    ])
+    console.print("[dim]Type a request, or /undo, /changes, /model <id>, /apply <patch file>, exit.[/dim]\n")
 
     tool_ctx = tools.ToolContext(
         ws=ws, approve=None if auto else approve_patch, test_timeout=test_timeout, on_test=print_test_run
@@ -428,19 +445,24 @@ def main(
             continue
 
         result = agent.run_request(
-            model, agent_messages, request, tool_ctx, max_calls, console.print, budget, reasoning
+            model, agent_messages, request, tool_ctx, max_calls, render_step, budget, reasoning
         )
         session_costs.append(result.cost)
         session_cost = None if None in session_costs else sum(session_costs)
         if result.final_text:
-            console.print(f"\n[bold]model:[/bold] {result.final_text}")
-        console.print(f"[bold]Model calls: {result.calls} / {result.limit} (stopped: {result.stop_reason})[/bold]")
-        console.print(usage_line(result, session_cost), highlight=False)
+            console.print()
+            console.print(Panel(escape(result.final_text), title="model", title_align="left", border_style="dim"))
         if result.tests is None:
-            console.print("[bold]Tests: not run (no edit made)[/bold]\n")
+            tests_line, color = "Tests: not run (no edit made)", "white"
         else:
             color = {"passed": "green", "failed": "red"}.get(result.tests.status, "yellow")
-            console.print(f"[bold {color}]Tests: {result.tests.summary()}[/bold {color}]\n")
+            tests_line = f"[{color}]Tests: {result.tests.summary()}[/{color}]"
+        console.print(Panel(
+            f"[bold]Model calls: {result.calls} / {result.limit} (stopped: {escape(result.stop_reason)})[/bold]\n"
+            f"{escape(usage_line(result, session_cost))}\n{tests_line}",
+            title="request done", title_align="left", border_style=color, expand=False,
+        ))
+        console.print()
 
 
 DEFAULT_REQUEST = (
@@ -725,7 +747,7 @@ def model_compare(
             ws = _checkout_workspace(base, Path(tmp))
             ctx = tools.ToolContext(ws=ws, approve=None, test_timeout=test_timeout, on_test=print_test_run)
             messages = [{"role": "system", "content": agent.SYSTEM_PROMPT}]
-            result = agent.run_request(model, messages, request, ctx, max_calls, console.print, None, reasoning)
+            result = agent.run_request(model, messages, request, ctx, max_calls, render_step, None, reasoning)
             saved = run_root / _slug(model)
             shutil.copytree(ws, saved, ignore=sandbox._skip_excluded(ws))
         console.print(f"[bold]{model}: stopped: {result.stop_reason} after {result.calls} calls; saved to {saved}[/bold]")
