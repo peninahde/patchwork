@@ -192,16 +192,23 @@ class RefreshReport:
     skipped: list[str] = field(default_factory=list)  # files with syntax errors
     embedded_chunks: int = 0
     seconds: float = 0.0
+    rebuilt_reason: str = ""  # why the saved index was not used, if it was not
+    save_error: str = ""  # why the refreshed index could not be saved, if it could not
 
     def summary(self) -> str:
+        notes = ""
+        if self.rebuilt_reason:
+            notes += f" (saved index not used: {self.rebuilt_reason})"
+        if self.save_error:
+            notes += f" (not saved: {self.save_error})"
         if not (self.added or self.changed or self.removed or self.skipped):
-            return "index up to date"
+            return "index up to date" + notes
         parts = []
         for label, files in (("added", self.added), ("re-embedded", self.changed), ("removed", self.removed),
                              ("skipped (syntax error)", self.skipped)):
             if files:
                 parts.append(f"{label}: {', '.join(files)}")
-        return f"index refreshed in {self.seconds:.2f}s ({self.embedded_chunks} chunks embedded); " + "; ".join(parts)
+        return f"index refreshed in {self.seconds:.2f}s ({self.embedded_chunks} chunks embedded); " + "; ".join(parts) + notes
 
 
 class CodeIndex:
@@ -214,20 +221,31 @@ class CodeIndex:
         self.file_hashes: dict[str, str] = {}
         self.chunks: list[Chunk] = []
         self.vectors = np.zeros((0, 0), dtype=np.float32)
+        self.load_problem = ""  # set when a saved index existed but could not be used
         self._load()
 
     def _load(self) -> None:
+        """Use the saved index if it is complete and readable; otherwise start empty and rebuild it."""
         index_path, vectors_path = self.folder / INDEX_FILE, self.folder / VECTORS_FILE
         if not (index_path.exists() and vectors_path.exists()):
             return
-        data = json.loads(index_path.read_text())
-        if (data.get("version"), data.get("model"), data.get("revision")) != (INDEX_VERSION, MODEL_NAME, MODEL_REVISION):
-            return  # built with a different model: start over
-        self.file_hashes = data["files"]
-        self.chunks = [Chunk(**c) for c in data["chunks"]]
-        self.vectors = np.load(vectors_path)
+        try:
+            data = json.loads(index_path.read_text())
+            if (data.get("version"), data.get("model"), data.get("revision")) != (INDEX_VERSION, MODEL_NAME, MODEL_REVISION):
+                return  # built with a different model: start over
+            file_hashes = dict(data["files"])
+            chunks = [Chunk(**c) for c in data["chunks"]]
+            vectors = np.load(vectors_path)
+            if len(chunks) != len(vectors):
+                raise ValueError(f"{len(chunks)} chunks but {len(vectors)} vectors")
+        except (OSError, ValueError, KeyError, TypeError, AttributeError) as exc:
+            # Unreadable, damaged or mismatched: a wrong index would give wrong results, so rebuild it.
+            self.load_problem = str(exc) or type(exc).__name__
+            return
+        self.file_hashes, self.chunks, self.vectors = file_hashes, chunks, vectors
 
     def _save(self) -> None:
+        """Raises OSError if the index cannot be written; refresh() reports it."""
         self.folder.mkdir(exist_ok=True)
         data = {
             "version": INDEX_VERSION, "model": MODEL_NAME, "revision": MODEL_REVISION,
@@ -239,7 +257,8 @@ class CodeIndex:
     def refresh(self) -> RefreshReport:
         """Bring the index in line with the files: embed new or edited files, drop deleted ones."""
         start = time.perf_counter()
-        report = RefreshReport()
+        report = RefreshReport(rebuilt_reason=self.load_problem)
+        self.load_problem = ""
         current = source_files(self.ws)
         keep = np.ones(len(self.chunks), dtype=bool)
         new_chunks: list[Chunk] = []
@@ -276,7 +295,10 @@ class CodeIndex:
             self.chunks = kept + new_chunks
             self.vectors = kept_vectors if self.chunks else np.zeros((0, 0), dtype=np.float32)
             report.embedded_chunks = len(new_texts)
-            self._save()
+            try:
+                self._save()
+            except OSError as exc:  # the search still works from memory; it is just not cached
+                report.save_error = exc.strerror or str(exc)
         report.seconds = time.perf_counter() - start
         return report
 
