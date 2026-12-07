@@ -602,8 +602,14 @@ def lookup_eval(
     ws = _workspace_or_exit(workspace_dir)
     try:
         questions = json.loads(questions_file.read_text())
-    except (OSError, json.JSONDecodeError) as exc:
+    except (OSError, ValueError) as exc:  # ValueError: not JSON, or not UTF-8
         console.print(f"[red]Cannot read {questions_file}: {exc}[/red]")
+        raise typer.Exit(1)
+    fields = {"id", "kind", "question", "answers"}
+    if not (isinstance(questions, list) and questions and all(
+        isinstance(q, dict) and fields <= q.keys() and isinstance(q["answers"], list) for q in questions
+    )):
+        console.print(f"[red]{questions_file} is not a list of questions with id, kind, question and answers.[/red]")
         raise typer.Exit(1)
 
     index = _load_index(ws)
