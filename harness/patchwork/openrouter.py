@@ -65,7 +65,10 @@ def chat(
     if response.status_code != 200:
         raise OpenRouterError(f"HTTP {response.status_code}: {response.text[:300]}")
 
-    data = response.json()
+    try:
+        data = response.json()
+    except ValueError as exc:
+        raise OpenRouterError(f"Reply is not valid JSON: {response.text[:300]}") from exc
     if "error" in data:
         raise OpenRouterError(str(data["error"]))
     try:
