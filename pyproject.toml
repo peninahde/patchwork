@@ -25,3 +25,7 @@ patchwork = "patchwork.cli:app"
 
 [tool.setuptools.packages.find]
 where = ["harness"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["harness"]
