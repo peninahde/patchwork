@@ -35,3 +35,4 @@ In a session: `/undo`, `/changes`, `/model <id>`, `/apply <patch file>`, `exit`.
 | `workspace/` | the demo program `wordstats` and its unit tests: the only folder the model can see |
 | `inputs/` | sample input, lookup questions, the model-compare feature request, whole-file vs diff comparison files |
 | `acceptance/` | the acceptance test, kept outside the workspace |
+| `tests/` | unit tests for the harness, with a scripted fake model and no Docker: run `pytest` from the repo root |
