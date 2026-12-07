@@ -14,6 +14,12 @@ def call(ctx, name: str, **arguments) -> str:
     return tools.run_tool(ctx, name, json.dumps(arguments))
 
 
+@pytest.fixture
+def read_calc(ctx):
+    """The model has read calc.py, which it must do before patching it."""
+    call(ctx, "read_file", path="calc.py")
+
+
 @pytest.mark.parametrize("name,raw,error", [
     ("delete_everything", "{}", "unknown tool 'delete_everything'"),
     ("read_file", "{not json", "not valid JSON"),
@@ -54,8 +60,7 @@ def test_a_file_must_be_read_before_it_is_patched(ctx, ws, test_runs):
     assert (ws / "calc.py").read_text() == PROGRAM and test_runs == []
 
 
-def test_a_patch_is_refused_if_the_file_changed_after_the_model_read_it(ctx, ws):
-    call(ctx, "read_file", path="calc.py")
+def test_a_patch_is_refused_if_the_file_changed_after_the_model_read_it(ctx, read_calc, ws):
     (ws / "calc.py").write_text("def add(a, b):\n    return b - a\n")  # someone else edits it
 
     result = call(ctx, "apply_diff", path="calc.py", diff=FIX_DIFF)
@@ -69,8 +74,7 @@ def test_a_patch_is_refused_if_the_file_changed_after_the_model_read_it(ctx, ws)
     (FIX_DIFF.replace("+++ b/calc.py", "+++ b/other.py"), "only 'calc.py' may be edited"),
     ("Here is the fix: return a + b", "Patch rejected"),
 ])
-def test_a_bad_patch_leaves_the_file_unchanged_and_runs_no_tests(ctx, ws, test_runs, diff, error):
-    call(ctx, "read_file", path="calc.py")
+def test_a_bad_patch_leaves_the_file_unchanged_and_runs_no_tests(ctx, read_calc, ws, test_runs, diff, error):
 
     result = call(ctx, "apply_diff", path="calc.py", diff=diff)
 
@@ -78,10 +82,9 @@ def test_a_bad_patch_leaves_the_file_unchanged_and_runs_no_tests(ctx, ws, test_r
     assert (ws / "calc.py").read_text() == PROGRAM and test_runs == []
 
 
-def test_a_patch_the_user_rejects_is_not_applied(ctx, ws, test_runs):
+def test_a_patch_the_user_rejects_is_not_applied(ctx, read_calc, ws, test_runs):
     shown = []
     ctx.approve = lambda path, diff: shown.append(path) or False
-    call(ctx, "read_file", path="calc.py")
 
     result = call(ctx, "apply_diff", path="calc.py", diff=FIX_DIFF)
 
@@ -110,8 +113,7 @@ def test_tests_changed_during_a_request_make_the_result_unverified(ctx, ws, test
     assert test_runs == []
 
 
-def test_run_tests_reuses_the_last_result_until_something_changes(ctx, ws, test_runs):
-    call(ctx, "read_file", path="calc.py")
+def test_run_tests_reuses_the_last_result_until_something_changes(ctx, read_calc, ws, test_runs):
     call(ctx, "apply_diff", path="calc.py", diff=FIX_DIFF)
     assert len(test_runs) == 1
 
@@ -123,9 +125,8 @@ def test_run_tests_reuses_the_last_result_until_something_changes(ctx, ws, test_
     assert len(test_runs) == 2
 
 
-def test_undo_restores_edited_files_and_removes_created_ones(ctx, ws):
+def test_undo_restores_edited_files_and_removes_created_ones(ctx, read_calc, ws):
     ctx.begin_checkpoint()
-    call(ctx, "read_file", path="calc.py")
     call(ctx, "apply_diff", path="calc.py", diff=FIX_DIFF)
     assert call(ctx, "apply_diff", path="helpers.py", diff=NEW_FILE_DIFF).startswith("Created helpers.py")
 
@@ -137,9 +138,8 @@ def test_undo_restores_edited_files_and_removes_created_ones(ctx, ws):
     assert "calc.py" not in ctx.read_hashes  # the model must read it again before the next patch
 
 
-def test_undo_skips_requests_that_changed_nothing(ctx, ws):
+def test_undo_skips_requests_that_changed_nothing(ctx, read_calc, ws):
     ctx.begin_checkpoint()
-    call(ctx, "read_file", path="calc.py")
     call(ctx, "apply_diff", path="calc.py", diff=FIX_DIFF)
     ctx.begin_checkpoint()  # a later request that only read files
 
