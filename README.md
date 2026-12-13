@@ -1,5 +1,7 @@
 # patchwork
 
+![patchwork terminal banner: a small ghost-like mascot next to the name in ASCII art](docs/banner.png)
+
 A coding agent for the terminal that edits and tests a Python project. I built it for an exercise in my Advanced Systems Development Using AI course.
 
 [Watch the demo](https://drive.google.com/file/d/1EFuyMp5GwSi44svX0pdD9scT3-2BFmuO/view)
